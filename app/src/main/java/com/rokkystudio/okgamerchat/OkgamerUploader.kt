@@ -20,9 +20,6 @@ class OkgamerUploader(
 ) {
 
     /**
-     * Загружает изображение в архив вложений чата.
-     */
-    /**
      * Загружает изображение размером не более 2 МБ в архив вложений чата.
      */
     fun uploadImage(uri: Uri, userHash: String): UploadResult {
@@ -120,6 +117,7 @@ class OkgamerUploader(
                 "multipart/form-data; boundary=" + boundary
             )
             connection.setRequestProperty("Accept", "application/json")
+            connection.setRequestProperty("X-Requested-With", "XMLHttpRequest")
             connection.setRequestProperty("Origin", SITE_ORIGIN)
             connection.setRequestProperty("Referer", CHAT_PAGE_URL)
             CookieManager.getInstance().getCookie(SITE_ORIGIN)?.let {
@@ -156,26 +154,44 @@ class OkgamerUploader(
             }.orEmpty()
 
             val json = try {
-                JSONObject(responseText)
+                JSONObject(responseText.removePrefix("\uFEFF").trim())
             } catch (exception: Exception) {
+                val responsePreview = responseText
+                    .replace(Regex("\\s+"), " ")
+                    .trim()
+                    .take(220)
+
                 return UploadResult(
                     false,
-                    error = "Сервер вернул некорректный ответ: " + responseCode
+                    error = if (responsePreview.isBlank()) {
+                        "Сервер вернул пустой ответ: HTTP $responseCode"
+                    } else {
+                        "Сервер вернул неожиданный ответ HTTP $responseCode: $responsePreview"
+                    }
                 )
             }
 
-            if (!json.optBoolean("ok")) {
+            if (responseCode !in 200..299 || !json.optBoolean("ok")) {
                 UploadResult(
                     false,
                     error = json.optString("error").ifBlank {
-                        "Сайт отклонил загрузку файла"
+                        "Сайт отклонил загрузку файла: HTTP $responseCode"
                     }
                 )
             } else {
-                UploadResult(
-                    success = true,
-                    file = json.optString("file")
-                )
+                val uploadedFile = json.optString("file")
+
+                if (uploadedFile.isBlank() || uploadedFile == "null") {
+                    UploadResult(
+                        false,
+                        error = "Сервер подтвердил запрос без адреса загруженного файла"
+                    )
+                } else {
+                    UploadResult(
+                        success = true,
+                        file = uploadedFile
+                    )
+                }
             }
         } catch (exception: Exception) {
             UploadResult(
