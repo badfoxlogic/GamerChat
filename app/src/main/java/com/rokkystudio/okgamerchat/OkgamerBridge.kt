@@ -68,10 +68,8 @@ class OkgamerBridge(
                             var body = node.querySelector('.text');
                             if (body) {
                                 body.querySelectorAll('a, button, [role="button"], [onclick]').forEach(function(control) {
-                                    var label = String(control.textContent || '').replace(/\s+/g, ' ').trim();
-                                    if (label === 'Показать полностью') {
+                                    if (control.classList.contains('ichat-long-more')) {
                                         control.setAttribute('data-okg-native-expanded-control', '1');
-                                        control.click();
                                     }
                                 });
                             }
@@ -1259,10 +1257,8 @@ class OkgamerBridge(
                     var body = node.querySelector('.text');
                     if (body) {
                         body.querySelectorAll('a, button, [role="button"], [onclick]').forEach(function(control) {
-                            var label = String(control.textContent || '').replace(/\s+/g, ' ').trim();
-                            if (label === 'Показать полностью') {
+                            if (control.classList.contains('ichat-long-more')) {
                                 control.setAttribute('data-okg-native-expanded-control', '1');
-                                control.click();
                             }
                         });
                     }
