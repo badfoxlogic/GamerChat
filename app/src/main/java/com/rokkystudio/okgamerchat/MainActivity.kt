@@ -2064,17 +2064,17 @@ class MainActivity : Activity(), SettingsFragment.Listener {
     }
 
     /**
-     * Создаёт inline-смайлик с увеличенным размером и отрисовкой без сглаживания.
+     * Создаёт inline-смайлик с единым целочисленным коэффициентом масштабирования.
      *
      * @param source URL GIF или изображения смайлика из HTML сообщения.
      * @param target TextView, содержащий inline-смайлик.
-     * @return Drawable с размером 56 dp по длинной стороне до завершения загрузки.
+     * @return Drawable смайлика с сохранением исходных пропорций.
      */
     private fun createInlineImageDrawable(source: String, target: TextView): Drawable {
         val url = source.trim()
         val result = LevelListDrawable()
         val placeholder = ColorDrawable(Color.TRANSPARENT)
-        val placeholderSize = dp(INLINE_EMOJI_SIZE_DP)
+        val placeholderSize = dp(SMILEY_PLACEHOLDER_SIZE_DP)
 
         placeholder.setBounds(0, 0, placeholderSize, placeholderSize)
         result.addLevel(0, 0, placeholder)
@@ -2085,22 +2085,31 @@ class MainActivity : Activity(), SettingsFragment.Listener {
                 return@loadMediaDrawable
             }
 
-            val naturalWidth = drawable.intrinsicWidth.takeIf { it > 0 } ?: placeholderSize
-            val naturalHeight = drawable.intrinsicHeight.takeIf { it > 0 } ?: placeholderSize
-            val maximumSize = dp(MAX_INLINE_IMAGE_SIZE_DP).toFloat()
-            val scale = maximumSize / maxOf(naturalWidth, naturalHeight)
-            val width = (naturalWidth * scale).toInt().coerceAtLeast(1)
-            val height = (naturalHeight * scale).toInt().coerceAtLeast(1)
+            val (width, height) = getSmileyDisplaySize(drawable)
 
             drawable.setBounds(0, 0, width, height)
             result.addLevel(1, 1, drawable)
             result.level = 1
             result.setBounds(0, 0, width, height)
+            target.requestLayout()
             startDrawableAnimation(drawable)
             target.invalidate()
         }
 
         return result
+    }
+
+    /**
+     * Вычисляет размеры смайлика с общим целочисленным коэффициентом увеличения.
+     *
+     * @param drawable Исходное изображение смайлика.
+     * @return Ширина и высота изображения после масштабирования с сохранением пропорций.
+     */
+    private fun getSmileyDisplaySize(drawable: Drawable): Pair<Int, Int> {
+        val width = drawable.intrinsicWidth.coerceAtLeast(1) * SMILEY_IMAGE_SCALE_FACTOR
+        val height = drawable.intrinsicHeight.coerceAtLeast(1) * SMILEY_IMAGE_SCALE_FACTOR
+
+        return width to height
     }
 
     /**
@@ -2111,6 +2120,8 @@ class MainActivity : Activity(), SettingsFragment.Listener {
      * @param pixelated Признак отключения фильтрации при масштабировании.
      * @return Drawable изображения или null, если декодирование невозможно.
      */
+
+
     private fun decodeMediaDrawable(
         file: java.io.File,
         onInvalidate: (() -> Unit)? = null,
@@ -5248,8 +5259,8 @@ class MainActivity : Activity(), SettingsFragment.Listener {
                     cell.addView(
                         preview,
                         LinearLayout.LayoutParams(
-                            dp(SMILEY_PICKER_IMAGE_SIZE_DP),
-                            dp(SMILEY_PICKER_IMAGE_SIZE_DP)
+                            dp(SMILEY_PLACEHOLDER_SIZE_DP),
+                            dp(SMILEY_PLACEHOLDER_SIZE_DP)
                         )
                     )
                     cell.addView(
@@ -5266,7 +5277,7 @@ class MainActivity : Activity(), SettingsFragment.Listener {
                         cell,
                         android.widget.GridLayout.LayoutParams().apply {
                             width = cellWidth
-                            height = dp(90)
+                            height = ViewGroup.LayoutParams.WRAP_CONTENT
                             setMargins(dp(3), dp(3), dp(3), dp(3))
                         }
                     )
@@ -5358,7 +5369,7 @@ class MainActivity : Activity(), SettingsFragment.Listener {
     }
 
     /**
-     * Загружает смайлик с пиксельной фильтрацией и отображает его в элементе выбора.
+     * Загружает смайлик и задаёт размер по общему целочисленному коэффициенту увеличения.
      *
      * @param url Адрес GIF или изображения смайлика.
      * @param target ImageView предварительного просмотра смайлика.
@@ -5370,6 +5381,12 @@ class MainActivity : Activity(), SettingsFragment.Listener {
             if (drawable == null || target.tag != url) {
                 return@loadMediaDrawable
             }
+
+            val (width, height) = getSmileyDisplaySize(drawable)
+            val layoutParams = target.layoutParams ?: LinearLayout.LayoutParams(width, height)
+            layoutParams.width = width
+            layoutParams.height = height
+            target.layoutParams = layoutParams
 
             target.setImageDrawable(drawable)
             startDrawableAnimation(drawable)
@@ -5952,10 +5969,9 @@ class MainActivity : Activity(), SettingsFragment.Listener {
         const val MAX_IMAGE_PREVIEW_HEIGHT_DP = 280
         const val MIN_IMAGE_PREVIEW_SIZE_DP = 96
         const val MAX_INLINE_IMAGE_DOWNLOAD_BYTES = 2L * 1024L * 1024L
-        const val INLINE_EMOJI_SIZE_DP = 56
-        const val SMILEY_PICKER_IMAGE_SIZE_DP = 64
+        const val SMILEY_PLACEHOLDER_SIZE_DP = 52
+        const val SMILEY_IMAGE_SCALE_FACTOR = 9
         const val GIF_HEADER_SIZE = 6
-        const val MAX_INLINE_IMAGE_SIZE_DP = 56
         const val MEDIA_VIEWER_MAX_SCALE = 6f
         const val MAX_AUDIO_DOWNLOAD_BYTES = 8L * 1024L * 1024L
 
