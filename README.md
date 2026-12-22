@@ -2,6 +2,10 @@
 
 GamerChat — нативное Android-приложение на Kotlin для общения в чате OKgamer.
 
+## Скриншоты
+
+<p align="center"><img src="files/chat.png" alt="Экран чата" width="190" />&nbsp;&nbsp;<img src="files/chats.png" alt="Список чатов" width="190" />&nbsp;&nbsp;<img src="files/settings.png" alt="Настройки" width="190" /></p>
+
 ## Архитектура
 
 Экран приложения построен на стандартных Android View. Скрытый WebView не отображается как интерфейс чата и выполняет задачи сайта: авторизация, хранение cookies, получение данных iChat из DOM, вызов штатных функций ответа и отправки, а также передача CSRF-токена загрузчику.
