@@ -1630,7 +1630,7 @@ class MainActivity : Activity(), SettingsFragment.Listener {
                         normalizeChatHtml(message.html),
                         Html.FROM_HTML_MODE_COMPACT,
                         Html.ImageGetter { source ->
-                            createInlineImageDrawable(source, body)
+                            createInlineImageDrawable(source, body, bubbleWidth - dp(24))
                         },
                         null
                     )
@@ -2068,13 +2068,18 @@ class MainActivity : Activity(), SettingsFragment.Listener {
      *
      * @param source URL GIF или изображения смайлика из HTML сообщения.
      * @param target TextView, содержащий inline-смайлик.
+     * @param maxWidthPx Максимальная ширина изображения в пикселях.
      * @return Drawable смайлика с сохранением исходных пропорций.
      */
-    private fun createInlineImageDrawable(source: String, target: TextView): Drawable {
+    private fun createInlineImageDrawable(
+        source: String,
+        target: TextView,
+        maxWidthPx: Int
+    ): Drawable {
         val url = source.trim()
         val result = LevelListDrawable()
         val placeholder = ColorDrawable(Color.TRANSPARENT)
-        val placeholderSize = dp(SMILEY_DISPLAY_SIZE_DP)
+        val placeholderSize = dp(SMILEY_PLACEHOLDER_SIZE_DP)
 
         placeholder.setBounds(0, 0, placeholderSize, placeholderSize)
         result.addLevel(0, 0, placeholder)
@@ -2085,7 +2090,7 @@ class MainActivity : Activity(), SettingsFragment.Listener {
                 return@loadMediaDrawable
             }
 
-            val (width, height) = getSmileyDisplaySize(drawable)
+            val (width, height) = getSmileyDisplaySize(drawable, maxWidthPx)
 
             drawable.setBounds(0, 0, width, height)
             result.addLevel(1, 1, drawable)
@@ -2100,16 +2105,22 @@ class MainActivity : Activity(), SettingsFragment.Listener {
     }
 
     /**
-     * Вычисляет размеры смайлика в общей области 52 dp с сохранением исходных пропорций.
+     * Масштабирует смайлик общим целочисленным коэффициентом и ограничивает ширину доступным местом.
      *
      * @param drawable Исходное изображение смайлика.
-     * @return Ширина и высота изображения, вписанного в общий размер отображения.
+     * @param maxWidthPx Максимальная ширина изображения в пикселях.
+     * @return Ширина и высота изображения после масштабирования.
      */
-    private fun getSmileyDisplaySize(drawable: Drawable): Pair<Int, Int> {
+    private fun getSmileyDisplaySize(
+        drawable: Drawable,
+        maxWidthPx: Int
+    ): Pair<Int, Int> {
         val naturalWidth = drawable.intrinsicWidth.takeIf { it > 0 } ?: 1
         val naturalHeight = drawable.intrinsicHeight.takeIf { it > 0 } ?: 1
-        val maximumSize = dp(SMILEY_DISPLAY_SIZE_DP).toFloat()
-        val scale = maximumSize / maxOf(naturalWidth, naturalHeight)
+        val scale = minOf(
+            SMILEY_IMAGE_SCALE_FACTOR.toFloat(),
+            maxWidthPx.coerceAtLeast(1).toFloat() / naturalWidth
+        )
         val width = (naturalWidth * scale).toInt().coerceAtLeast(1)
         val height = (naturalHeight * scale).toInt().coerceAtLeast(1)
 
@@ -5182,9 +5193,6 @@ class MainActivity : Activity(), SettingsFragment.Listener {
                 val dialog = Dialog(this)
                 val dialogWidth = (resources.displayMetrics.widthPixels * 0.94f).toInt()
                 val dialogHeight = (resources.displayMetrics.heightPixels * 2f / 3f).toInt()
-                val availableWidth = dialogWidth - dp(28)
-                val columnCount = (availableWidth / dp(80)).coerceIn(3, 5)
-                val cellWidth = (availableWidth / columnCount) - dp(6)
 
                 val content = LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL
@@ -5229,9 +5237,7 @@ class MainActivity : Activity(), SettingsFragment.Listener {
                     LinearLayout.LayoutParams(dp(42), dp(42))
                 )
 
-                val grid = android.widget.GridLayout(this).apply {
-                    this.columnCount = columnCount
-                    alignmentMode = android.widget.GridLayout.ALIGN_BOUNDS
+                val flowLayout = SmileyFlowLayout(this, dp(8), dp(10)).apply {
                     setPadding(dp(4), dp(6), dp(4), dp(6))
                 }
 
@@ -5247,6 +5253,8 @@ class MainActivity : Activity(), SettingsFragment.Listener {
                         gravity = Gravity.CENTER
                         setTextColor(COLOR_TEXT)
                         maxLines = 1
+                        maxWidth = dialogWidth - dp(20)
+                        ellipsize = android.text.TextUtils.TruncateAt.END
                     }
 
                     val cell = LinearLayout(this).apply {
@@ -5263,30 +5271,31 @@ class MainActivity : Activity(), SettingsFragment.Listener {
                     cell.addView(
                         preview,
                         LinearLayout.LayoutParams(
-                            dp(SMILEY_DISPLAY_SIZE_DP),
-                            dp(SMILEY_DISPLAY_SIZE_DP)
+                            dp(SMILEY_PLACEHOLDER_SIZE_DP),
+                            dp(SMILEY_PLACEHOLDER_SIZE_DP)
                         )
                     )
                     cell.addView(
                         label,
                         LinearLayout.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
                             ViewGroup.LayoutParams.WRAP_CONTENT
                         ).apply {
                             topMargin = dp(2)
                         }
                     )
 
-                    grid.addView(
+                    flowLayout.addView(
                         cell,
-                        android.widget.GridLayout.LayoutParams().apply {
-                            width = cellWidth
-                            height = ViewGroup.LayoutParams.WRAP_CONTENT
+                        ViewGroup.MarginLayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        ).apply {
                             setMargins(dp(3), dp(3), dp(3), dp(3))
                         }
                     )
 
-                    loadSmileyPreview(smiley.imageUrl, preview)
+                    loadSmileyPreview(smiley.imageUrl, preview, dialogWidth - dp(20))
                 }
 
                 val scrollView = ScrollView(this).apply {
@@ -5294,7 +5303,7 @@ class MainActivity : Activity(), SettingsFragment.Listener {
                     clipToPadding = false
                     setBackgroundColor(COLOR_BACKGROUND)
                     addView(
-                        grid,
+                        flowLayout,
                         ViewGroup.LayoutParams(
                             ViewGroup.LayoutParams.MATCH_PARENT,
                             ViewGroup.LayoutParams.WRAP_CONTENT
@@ -5377,8 +5386,9 @@ class MainActivity : Activity(), SettingsFragment.Listener {
      *
      * @param url Адрес GIF или изображения смайлика.
      * @param target ImageView предварительного просмотра смайлика.
+     * @param maxWidthPx Максимальная ширина изображения в пикселях.
      */
-    private fun loadSmileyPreview(url: String, target: ImageView) {
+    private fun loadSmileyPreview(url: String, target: ImageView, maxWidthPx: Int) {
         target.tag = url
 
         loadMediaDrawable(url, pixelated = true, onInvalidate = { target.invalidate() }) { drawable ->
@@ -5386,7 +5396,7 @@ class MainActivity : Activity(), SettingsFragment.Listener {
                 return@loadMediaDrawable
             }
 
-            val (width, height) = getSmileyDisplaySize(drawable)
+            val (width, height) = getSmileyDisplaySize(drawable, maxWidthPx)
             val layoutParams = target.layoutParams ?: LinearLayout.LayoutParams(width, height)
             layoutParams.width = width
             layoutParams.height = height
@@ -5973,7 +5983,8 @@ class MainActivity : Activity(), SettingsFragment.Listener {
         const val MAX_IMAGE_PREVIEW_HEIGHT_DP = 280
         const val MIN_IMAGE_PREVIEW_SIZE_DP = 96
         const val MAX_INLINE_IMAGE_DOWNLOAD_BYTES = 2L * 1024L * 1024L
-        const val SMILEY_DISPLAY_SIZE_DP = 52
+        const val SMILEY_PLACEHOLDER_SIZE_DP = 52
+        const val SMILEY_IMAGE_SCALE_FACTOR = 9
         const val GIF_HEADER_SIZE = 6
         const val MEDIA_VIEWER_MAX_SCALE = 6f
         const val MAX_AUDIO_DOWNLOAD_BYTES = 8L * 1024L * 1024L
