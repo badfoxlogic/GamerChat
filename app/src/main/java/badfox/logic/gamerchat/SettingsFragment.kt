@@ -1,4 +1,4 @@
-package com.rokkystudio.okgamerchat
+package badfox.logic.gamerchat
 
 import android.app.Fragment
 import android.content.Context

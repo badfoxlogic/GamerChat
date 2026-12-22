@@ -1,4 +1,4 @@
-package com.rokkystudio.okgamerchat
+package badfox.logic.gamerchat
 
 import android.media.AudioFormat
 import android.media.AudioRecord

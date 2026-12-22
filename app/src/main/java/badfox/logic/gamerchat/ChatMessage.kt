@@ -1,4 +1,4 @@
-package com.rokkystudio.okgamerchat
+package badfox.logic.gamerchat
 
 /**
  * Содержит сообщение общей ленты OKgamer, адресата ответа, форматированное содержимое и вложения.

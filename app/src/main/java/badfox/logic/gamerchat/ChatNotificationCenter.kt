@@ -1,4 +1,4 @@
-package com.rokkystudio.okgamerchat
+package badfox.logic.gamerchat
 
 import android.Manifest
 import android.app.Notification
@@ -18,21 +18,21 @@ import java.util.Locale
  */
 internal object ChatNotificationCenter {
 
-    const val EXTRA_PEER = "com.rokkystudio.okgamerchat.extra.PEER"
-    const val EXTRA_MESSAGE_ID = "com.rokkystudio.okgamerchat.extra.MESSAGE_ID"
+    const val EXTRA_PEER = "badfox.logic.gamerchat.extra.PEER"
+    const val EXTRA_MESSAGE_ID = "badfox.logic.gamerchat.extra.MESSAGE_ID"
 
     const val SYNC_NOTIFICATION_ID = 7100
     const val MESSAGES_CHANNEL_ID = "private_messages"
     const val SYNC_CHANNEL_ID = "background_sync_status"
 
-    private const val NOTIFICATION_GROUP_KEY = "com.rokkystudio.okgamerchat.MESSAGES"
-    private const val EXTRA_MESSAGE_ORDER = "com.rokkystudio.okgamerchat.extra.MESSAGE_ORDER"
+    private const val NOTIFICATION_GROUP_KEY = "badfox.logic.gamerchat.MESSAGES"
+    private const val EXTRA_MESSAGE_ORDER = "badfox.logic.gamerchat.extra.MESSAGE_ORDER"
     private const val MAX_MESSAGE_NOTIFICATIONS = 3
 
     private const val PREFERENCES_NAME = "chat_sync_control"
     private const val PREFERENCE_ENABLED = "enabled"
     private const val PREFERENCE_NOTIFICATION_ID_PREFIX = "notification_id:"
-    private const val ACTION_SYNC_DISABLED = "com.rokkystudio.okgamerchat.SYNC_DISABLED"
+    private const val ACTION_SYNC_DISABLED = "badfox.logic.gamerchat.SYNC_DISABLED"
 
     /**
      * Содержит последнюю запись уведомления отправителя для сортировки и обновления группы.

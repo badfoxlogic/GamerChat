@@ -7,3 +7,8 @@ local.properties
 **/build/
 .DS_Store
 Thumbs.db
+
+# Android release signing material
+*.jks
+*.keystore
+/dist/

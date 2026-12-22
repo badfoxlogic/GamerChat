@@ -1,4 +1,4 @@
-package com.rokkystudio.okgamerchat
+package badfox.logic.gamerchat
 
 import android.app.Service
 import android.content.Intent
@@ -241,10 +241,10 @@ class ChatSyncService : Service() {
     companion object {
         private const val TAG = "ChatSyncService"
 
-        const val ACTION_STOP = "com.rokkystudio.okgamerchat.action.STOP_SYNC"
-        const val ACTION_UPDATE_VISIBILITY = "com.rokkystudio.okgamerchat.action.UPDATE_VISIBILITY"
-        const val EXTRA_APP_VISIBLE = "com.rokkystudio.okgamerchat.extra.APP_VISIBLE"
-        const val EXTRA_RELOAD_SESSION = "com.rokkystudio.okgamerchat.extra.RELOAD_SESSION"
+        const val ACTION_STOP = "badfox.logic.gamerchat.action.STOP_SYNC"
+        const val ACTION_UPDATE_VISIBILITY = "badfox.logic.gamerchat.action.UPDATE_VISIBILITY"
+        const val EXTRA_APP_VISIBLE = "badfox.logic.gamerchat.extra.APP_VISIBLE"
+        const val EXTRA_RELOAD_SESSION = "badfox.logic.gamerchat.extra.RELOAD_SESSION"
 
         private const val SYNC_INTERVAL_MS = 5000L
         private const val SNAPSHOT_DELAY_MS = 650L
