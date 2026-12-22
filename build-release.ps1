@@ -67,5 +67,6 @@ finally {
     Remove-Item Env:BADFOX_RELEASE_STORE_PASSWORD -ErrorAction SilentlyContinue
     Remove-Item Env:BADFOX_RELEASE_KEY_ALIAS -ErrorAction SilentlyContinue
     Remove-Item Env:BADFOX_RELEASE_KEY_PASSWORD -ErrorAction SilentlyContinue
+    & "$PSScriptRoot\gradlew.bat" --stop | Out-Null
 }
 
