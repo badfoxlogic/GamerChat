@@ -131,6 +131,8 @@ class MainActivity : Activity(), SettingsFragment.Listener {
     private var isLoadingHistory = false
     private var isFollowingLatestMessages = true
     private var currentUsername = ""
+    private var availableReactions: List<String> = emptyList()
+    private var hiddenAuthors: Set<String> = emptySet()
     private var isAuthenticated = false
     private var loginMode = false
     private var isActivityVisible = false
@@ -144,6 +146,7 @@ class MainActivity : Activity(), SettingsFragment.Listener {
     private var restoreSettingsOpen = false
     private var restoreConversationOpen = false
     private var restoreConversationPeer: String? = null
+    private var restoreConversationKey = GENERAL_CONVERSATION_KEY
     private var voiceRecorder: VoiceRecorder? = null
     private var mediaPlayer: MediaPlayer? = null
     private var activeAudioUrl = ""
@@ -208,6 +211,10 @@ class MainActivity : Activity(), SettingsFragment.Listener {
             restoreSettingsOpen = savedInstanceState.getBoolean(STATE_SETTINGS_OPEN, false)
             restoreConversationOpen = savedInstanceState.getBoolean(STATE_CONVERSATION_OPEN, false)
             restoreConversationPeer = savedInstanceState.getString(STATE_CONVERSATION_PEER)
+            restoreConversationKey = savedInstanceState.getString(
+                STATE_CONVERSATION_KEY,
+                GENERAL_CONVERSATION_KEY
+            ) ?: GENERAL_CONVERSATION_KEY
             restoreScreenPending = restoreSettingsOpen || restoreConversationOpen
 
             if (loginMode) {
@@ -322,7 +329,7 @@ class MainActivity : Activity(), SettingsFragment.Listener {
             gravity = Gravity.CENTER
             setTextColor(Color.WHITE)
             background = circleDrawable(COLOR_ACCENT)
-            contentDescription = "OKGamerChat"
+            contentDescription = "GamerChat"
             isClickable = false
         }
 
@@ -402,7 +409,7 @@ class MainActivity : Activity(), SettingsFragment.Listener {
             isFillViewport = true
             clipToPadding = false
             overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
-            background = chatWallpaperDrawable()
+            setBackgroundColor(COLOR_BACKGROUND)
         }
 
         chatListContainer = LinearLayout(this).apply {
@@ -689,6 +696,29 @@ class MainActivity : Activity(), SettingsFragment.Listener {
             )
         }
 
+        val smileyAction = TextView(this).apply {
+            text = "☺"
+            textSize = 17f
+            gravity = Gravity.CENTER
+            setTextColor(COLOR_ACCENT_DARK)
+            background = roundedDrawable(COLOR_BUTTON_LIGHT, 8)
+            setPadding(dp(11), dp(7), dp(11), dp(7))
+            contentDescription = "Вставить смайлик"
+            setOnClickListener {
+                showSmileyPicker()
+            }
+        }
+
+        formattingRow.addView(
+            smileyAction,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                dp(34)
+            ).apply {
+                marginEnd = dp(6)
+            }
+        )
+
         val formattingScroll = android.widget.HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
             addView(
@@ -968,7 +998,7 @@ class MainActivity : Activity(), SettingsFragment.Listener {
     }
 
     /**
-     * Вызывает штатное обновление сайта и получает снимок ленты сообщений.
+     * Вызывает штатное обновление сайта и применяет снимок ленты после завершения запроса.
      */
     private fun refreshChat() {
         if (!::bridge.isInitialized ||
@@ -995,13 +1025,20 @@ class MainActivity : Activity(), SettingsFragment.Listener {
         }
     }
 
-        /**
-     * Применяет снимок общей ленты, обновляет счётчики непрочитанного и активный диалог.
+    /**
+     * Применяет сообщения, реакции и список скрытых авторов, обновляет непрочитанное состояние и диалоги.
      */
     private fun applySnapshot(snapshot: ChatSnapshot) {
         currentUsername = snapshot.username
+        availableReactions = snapshot.availableReactions
+        hiddenAuthors = snapshot.ignoredAuthors
+            .map { it.lowercase(Locale.ROOT) }
+            .toSet()
         isAuthenticated = snapshot.authenticated
         toolbarSubtitle.text = when {
+            isConversationOpen && currentConversationKey == GENERAL_CONVERSATION_KEY ->
+                "Общая лента OKgamer"
+            isConversationOpen -> "Личная переписка · сообщения общей ленты"
             isAuthenticated && currentUsername.isNotBlank() ->
                 "Вы вошли как " + currentUsername
             isAuthenticated -> "Вы вошли в OKgamer"
@@ -1015,7 +1052,7 @@ class MainActivity : Activity(), SettingsFragment.Listener {
         updateAccountStatus()
 
         allMessages = mergeMessages(allMessages, snapshot.messages)
-        processUnreadMessages(snapshot.messages)
+        processUnreadMessages(snapshot.messages.filterNot { isAuthorHidden(it.author) })
         updateChatList()
         restoreSavedScreen()
         openPendingNotificationConversation()
@@ -1059,7 +1096,7 @@ class MainActivity : Activity(), SettingsFragment.Listener {
                 historyHasMore = page.hasMore && historyPage < MAX_HISTORY_PAGES
                 historyLoadButton.visibility = if (historyHasMore) View.VISIBLE else View.GONE
                 allMessages = mergeMessages(allMessages, page.messages)
-                processUnreadMessages(page.messages)
+                processUnreadMessages(page.messages.filterNot { isAuthorHidden(it.author) })
                 updateChatList()
 
                 if (isConversationOpen && !isSettingsOpen) {
@@ -1080,8 +1117,8 @@ class MainActivity : Activity(), SettingsFragment.Listener {
      * Загружает следующую более старую страницу, когда пользователь достигает верхней границы ленты.
      */
     private fun loadOlderHistory() {
-        if (!isConversationOpen || isLoadingHistory || !historyHasMore ||
-            historyPage >= MAX_HISTORY_PAGES) {
+        if (!isConversationOpen || isLoadingHistory ||
+            !historyHasMore || historyPage >= MAX_HISTORY_PAGES) {
             return
         }
 
@@ -1113,7 +1150,7 @@ class MainActivity : Activity(), SettingsFragment.Listener {
                 historyLoadButton.text = "Загрузить предыдущие сообщения"
                 historyLoadButton.visibility = if (historyHasMore) View.VISIBLE else View.GONE
                 allMessages = mergeMessages(allMessages, page.messages)
-                processUnreadMessages(page.messages)
+                processUnreadMessages(page.messages.filterNot { isAuthorHidden(it.author) })
                 updateChatList()
                 renderMessages(
                     messagesForConversation(currentConversationKey),
@@ -1133,7 +1170,17 @@ class MainActivity : Activity(), SettingsFragment.Listener {
     }
 
     /**
-     * Объединяет сообщения по идентификатору сайта и возвращает ограниченное хронологическое окно.
+     * Проверяет, включён ли автор в серверный список скрытых участников.
+     *
+     * @param author Никнейм автора сообщения.
+     * @return true, если сообщения автора исключаются из нативной ленты.
+     */
+    private fun isAuthorHidden(author: String): Boolean {
+        return author.isNotBlank() && author.lowercase(Locale.ROOT) in hiddenAuthors
+    }
+
+    /**
+     * Объединяет сообщения по идентификатору сайта, исключает скрытых авторов и возвращает хронологическое окно.
      */
     private fun mergeMessages(
         existing: List<ChatMessage>,
@@ -1141,14 +1188,14 @@ class MainActivity : Activity(), SettingsFragment.Listener {
     ): List<ChatMessage> {
         val messagesById = LinkedHashMap<String, ChatMessage>()
 
-        existing.forEachIndexed { index, message ->
+        existing.filterNot { isAuthorHidden(it.author) }.forEachIndexed { index, message ->
             val key = message.id.ifBlank {
                 "legacy:$index:${message.author}:${message.time}"
             }
             messagesById[key] = message
         }
 
-        incoming.forEachIndexed { index, message ->
+        incoming.filterNot { isAuthorHidden(it.author) }.forEachIndexed { index, message ->
             val key = message.id.ifBlank {
                 "legacy:$index:${message.author}:${message.time}"
             }
@@ -1408,7 +1455,36 @@ class MainActivity : Activity(), SettingsFragment.Listener {
 
 
     /**
-     * Создаёт строку сообщения с аватаром и пузырём входящего или исходящего сообщения.
+     * Возвращает цвета пузырька с учётом направления сообщения и адресата текущей переписки.
+     *
+     * @param message Сообщение, для которого выбирается оформление.
+     * @return Цвет заливки и цвет границы пузырька.
+     */
+    private fun messageBubbleColors(message: ChatMessage): Pair<Int, Int> {
+        val isPrivateMessage = currentConversationPeer?.let { peer ->
+            if (message.isOwn) {
+                message.isAddressedTo(peer)
+            } else {
+                message.isAddressedTo(currentUsername)
+            }
+        } ?: false
+
+        val color = when {
+            isPrivateMessage -> COLOR_PRIVATE_BUBBLE
+            message.isOwn -> COLOR_OUTGOING_BUBBLE
+            else -> palette.incomingBubble
+        }
+        val border = when {
+            isPrivateMessage -> COLOR_PRIVATE_BORDER
+            message.isOwn -> COLOR_OUTGOING_BORDER
+            else -> COLOR_BORDER
+        }
+
+        return color to border
+    }
+
+    /**
+     * Создаёт облачко сообщения с автором, вложениями, реакциями, временем и контекстным меню.
      */
     private fun buildMessageRow(message: ChatMessage): View {
         val row = LinearLayout(this).apply {
@@ -1418,34 +1494,22 @@ class MainActivity : Activity(), SettingsFragment.Listener {
         }
 
         val bubbleWidth = (resources.displayMetrics.widthPixels * 0.78f).toInt()
+        val isUnreadMessage = chatReadState.isUnread(
+            currentUsername,
+            currentConversationKey,
+            message.id
+        )
+        val (bubbleColor, borderColor) = messageBubbleColors(message)
         val bubble = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(12), dp(9), dp(12), dp(7))
-            val isPrivateMessage = currentConversationPeer?.let { peer ->
-                if (message.isOwn) {
-                    message.replyTo.equals(peer, ignoreCase = true)
-                } else {
-                    message.replyTo.equals(currentUsername, ignoreCase = true)
-                }
-            } ?: false
-
-            val bubbleColor = when {
-                isPrivateMessage -> COLOR_PRIVATE_BUBBLE
-                message.isOwn -> COLOR_OUTGOING_BUBBLE
-                else -> palette.incomingBubble
-            }
-            val borderColor = when {
-                isPrivateMessage -> COLOR_PRIVATE_BORDER
-                message.isOwn -> COLOR_OUTGOING_BORDER
-                else -> COLOR_BORDER
-            }
-
             background = messageBubbleDrawable(
                 color = bubbleColor,
                 borderColor = borderColor,
-                isOutgoing = message.isOwn
+                isOutgoing = message.isOwn,
+                isUnread = isUnreadMessage
             )
-            elevation = dp(1).toFloat()
+            elevation = dp(if (isUnreadMessage) 3 else 1).toFloat()
         }
 
         if (message.isOwn) {
@@ -1523,6 +1587,9 @@ class MainActivity : Activity(), SettingsFragment.Listener {
             body.setLineSpacing(dp(2).toFloat(), 1f)
             body.linksClickable = true
             body.movementMethod = android.text.method.LinkMovementMethod.getInstance()
+            body.setOnClickListener {
+                showMessageContextMenu(it, message)
+            }
 
             bubble.addView(
                 body,
@@ -1557,31 +1624,98 @@ class MainActivity : Activity(), SettingsFragment.Listener {
             )
         }
 
+        val visibleReactions = message.reactions.filter { it.count > 0 }
+
+        if (visibleReactions.isNotEmpty()) {
+            val reactionRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+
+            visibleReactions.forEach { reaction ->
+                val isSelected = reaction.voters.any {
+                    it.equals(currentUsername, ignoreCase = true)
+                }
+                val reactionChip = TextView(this).apply {
+                    text = "${reaction.emoji} ${reaction.count}"
+                    textSize = 13f
+                    gravity = Gravity.CENTER
+                    setTextColor(COLOR_TEXT)
+                    setPadding(dp(7), dp(3), dp(7), dp(3))
+                    minWidth = dp(38)
+                    background = roundedDrawable(
+                        if (isSelected) COLOR_PRIVATE_BUBBLE else COLOR_REPLY_BACKGROUND,
+                        16,
+                        if (isSelected) COLOR_ACCENT else COLOR_PRIVATE_BORDER,
+                        if (isSelected) 2 else 1
+                    )
+                    contentDescription = buildString {
+                        append(reaction.emoji)
+                        append(", ${reaction.count}")
+                        if (isSelected) {
+                            append(", выбрана вами")
+                        }
+                        if (reaction.voters.isNotEmpty()) {
+                            append(": ${reaction.voters.joinToString()}")
+                        }
+                    }
+                    setOnClickListener {
+                        selectMessageReaction(message, reaction.emoji)
+                    }
+                }
+
+                reactionRow.addView(
+                    reactionChip,
+                    LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        dp(34)
+                    ).apply {
+                        marginEnd = dp(4)
+                    }
+                )
+            }
+
+            bubble.addView(
+                reactionRow,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    topMargin = dp(7)
+                }
+            )
+        }
+
         val footer = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
 
-        val replyButton = TextView(this).apply {
-            visibility = if (message.isOwn) View.GONE else View.VISIBLE
-            text = "↩ Ответить"
-            textSize = 11f
-            setTextColor(COLOR_ACCENT_DARK)
-            setPadding(0, dp(5), dp(8), dp(2))
-            setOnClickListener {
-                replyToMessage(message.author)
+
+        footer.addView(Space(this), LinearLayout.LayoutParams(0, 1, 1f))
+
+        if (isUnreadMessage) {
+            val unreadIndicator = View(this).apply {
+                tag = MESSAGE_UNREAD_INDICATOR_TAG
+                background = circleDrawable(COLOR_ACCENT)
             }
+
+            footer.addView(
+                unreadIndicator,
+                LinearLayout.LayoutParams(dp(6), dp(6)).apply {
+                    marginEnd = dp(6)
+                }
+            )
         }
 
-        footer.addView(
-            replyButton,
-            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        )
-
         val time = TextView(this).apply {
-            text = message.time
+            text = formatMessageTime(message.time)
             textSize = 10f
             setTextColor(COLOR_MUTED)
+            setSingleLine(true)
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            includeFontPadding = false
         }
 
         footer.addView(time)
@@ -1595,6 +1729,14 @@ class MainActivity : Activity(), SettingsFragment.Listener {
                 topMargin = dp(3)
             }
         )
+
+        bubble.apply {
+            isClickable = true
+            isFocusable = true
+            setOnClickListener {
+                showMessageContextMenu(this, message)
+            }
+        }
 
         row.addView(
             bubble,
@@ -2107,15 +2249,771 @@ class MainActivity : Activity(), SettingsFragment.Listener {
     }
 
     /**
-     * Вызывает штатную функцию ответа сайта и показывает цитату в редакторе.
+     * Показывает над сообщением горизонтальную панель реакций и компактную карточку действий.
+     *
+     * @param anchor Облачко сообщения, относительно которого размещается панель.
+     * @param message Сообщение, для которого выбирается реакция или действие.
      */
-    private fun replyToMessage(author: String) {
+    private fun showMessageContextMenu(anchor: View, message: ChatMessage) {
+        val popup = android.widget.PopupWindow(this)
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        val reactionCard = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(5), dp(4), dp(5), dp(4))
+            background = roundedDrawable(COLOR_STATUS_BACKGROUND, 24, COLOR_BORDER, 1)
+        }
+        val reactionScroll = android.widget.HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+        }
+        val reactionRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        availableReactions.distinct().forEach { emoji ->
+            val reactionButton = TextView(this).apply {
+                text = emoji
+                textSize = 21f
+                gravity = Gravity.CENTER
+                minWidth = dp(40)
+                minHeight = dp(40)
+                setOnClickListener {
+                    popup.dismiss()
+                    selectMessageReaction(message, emoji)
+                }
+            }
+            reactionRow.addView(
+                reactionButton,
+                LinearLayout.LayoutParams(dp(40), dp(40))
+            )
+        }
+
+        reactionScroll.addView(reactionRow)
+        reactionCard.addView(
+            reactionScroll,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(40)
+            )
+        )
+        content.addView(
+            reactionCard,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(48)
+            )
+        )
+
+        val actionCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(5), dp(4), dp(5), dp(4))
+            background = roundedDrawable(COLOR_STATUS_BACKGROUND, 16, COLOR_BORDER, 1)
+        }
+
+        fun addAction(
+            icon: String,
+            title: String,
+            destructive: Boolean = false,
+            onClick: () -> Unit
+        ) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(11), 0, dp(11), 0)
+                isClickable = true
+                isFocusable = true
+                setBackgroundResource(android.R.drawable.list_selector_background)
+                setOnClickListener {
+                    popup.dismiss()
+                    onClick()
+                }
+            }
+            val iconView = TextView(this).apply {
+                text = icon
+                textSize = 19f
+                gravity = Gravity.CENTER
+                setTextColor(
+                    if (destructive) Color.rgb(218, 105, 105) else COLOR_TEXT
+                )
+            }
+            row.addView(
+                iconView,
+                LinearLayout.LayoutParams(dp(34), ViewGroup.LayoutParams.MATCH_PARENT)
+            )
+            val titleView = TextView(this).apply {
+                text = title
+                textSize = 14f
+                setTextColor(
+                    if (destructive) Color.rgb(218, 105, 105) else COLOR_TEXT
+                )
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            row.addView(
+                titleView,
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+            )
+            actionCard.addView(
+                row,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    dp(42)
+                )
+            )
+            actionCard.addView(
+                View(this).apply { setBackgroundColor(COLOR_BORDER) },
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    dp(1)
+                ).apply {
+                    marginStart = dp(11)
+                    marginEnd = dp(11)
+                }
+            )
+        }
+
+        addAction("↩", "Ответить") {
+            replyToMessage(message.author, null)
+        }
+        addAction("👥", "Ответить нескольким") {
+            showMultipleRecipientReplyPicker(message)
+        }
+        addAction("▣", "Копировать") {
+            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as
+                android.content.ClipboardManager
+            clipboard.setPrimaryClip(
+                android.content.ClipData.newPlainText("Сообщение", message.text)
+            )
+            Toast.makeText(this, "Текст скопирован", Toast.LENGTH_SHORT).show()
+        }
+        addAction("➜", "Переслать") {
+            showForwardPicker(message)
+        }
+        addAction("🔖", "В Избранное OKgamer") {
+            addMessageBookmark(message)
+        }
+        addAction("⋯", "Другие действия") {
+            showMessageActionsMenu(anchor, message)
+        }
+
+        content.addView(
+            actionCard,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(6)
+            }
+        )
+
+        val popupWidth = minOf(
+            resources.displayMetrics.widthPixels - dp(24),
+            dp(270)
+        ).coerceAtLeast(dp(220))
+        content.measure(
+            View.MeasureSpec.makeMeasureSpec(popupWidth, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(
+                resources.displayMetrics.heightPixels,
+                View.MeasureSpec.AT_MOST
+            )
+        )
+
+        popup.contentView = content
+        popup.width = popupWidth
+        popup.height = content.measuredHeight
+        popup.isFocusable = true
+        popup.isOutsideTouchable = true
+        popup.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+        popup.elevation = dp(12).toFloat()
+
+        val location = IntArray(2)
+        anchor.getLocationInWindow(location)
+        val screenWidth = resources.displayMetrics.widthPixels
+        val screenHeight = resources.displayMetrics.heightPixels
+        val popupHeight = content.measuredHeight
+        val popupX = (
+            if (message.isOwn) location[0] + anchor.width - popupWidth
+            else location[0]
+        ).coerceIn(dp(8), (screenWidth - popupWidth - dp(8)).coerceAtLeast(dp(8)))
+        val popupY = if (location[1] >= popupHeight + dp(16)) {
+            location[1] - popupHeight - dp(8)
+        } else {
+            (location[1] + anchor.height + dp(8))
+                .coerceAtMost(screenHeight - popupHeight - dp(8))
+                .coerceAtLeast(dp(8))
+        }
+
+        popup.showAtLocation(
+            window.decorView,
+            Gravity.TOP or Gravity.LEFT,
+            popupX,
+            popupY
+        )
+    }
+
+    /**
+     * Добавляет сообщение в серверное «Избранное» через штатный механизм OKgamer.
+     *
+     * @param message Сообщение для добавления в список закладок OKgamer.
+     */
+    private fun addMessageBookmark(message: ChatMessage) {
         if (!isAuthenticated) {
             showLoginPage()
             return
         }
 
-        bridge.replyTo(author) { text ->
+        bridge.addBookmark(message.id) { available ->
+            runOnUiThread {
+                Toast.makeText(
+                    this,
+                    if (available) {
+                        "Запрос на добавление в Избранное OKgamer отправлен"
+                    } else {
+                        "Не удалось добавить сообщение в Избранное"
+                    },
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+    }
+
+    /**
+     * Показывает стандартное меню дополнительных действий над выбранным сообщением.
+     *
+     * @param anchor Облачко, возле которого отображается меню.
+     * @param message Сообщение, для которого выполняется выбранная операция.
+     */
+    private fun showMessageActionsMenu(anchor: View, message: ChatMessage) {
+        val menu = PopupMenu(this, anchor)
+        menu.menu.add(0, MENU_MESSAGE_REPLY, 0, "Ответить автору")
+        menu.menu.add(0, MENU_MESSAGE_QUOTE, 1, "Ответить цитатой")
+        menu.menu.add(0, MENU_MESSAGE_COPY, 2, "Копировать текст")
+        menu.menu.add(0, MENU_MESSAGE_HIDE_AUTHOR, 3, "Заблокировать пользователя")
+        menu.menu.add(0, MENU_MESSAGE_REPORT, 4, "Пожаловаться")
+
+        menu.setOnMenuItemClickListener { item ->
+            when (item.itemId) {
+                MENU_MESSAGE_REPLY -> {
+                    replyToMessage(message.author, null)
+                    true
+                }
+                MENU_MESSAGE_QUOTE -> {
+                    replyToMessage(message.author, message.text)
+                    true
+                }
+                MENU_MESSAGE_COPY -> {
+                    val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as
+                        android.content.ClipboardManager
+                    clipboard.setPrimaryClip(
+                        android.content.ClipData.newPlainText("Сообщение", message.text)
+                    )
+                    Toast.makeText(this, "Текст скопирован", Toast.LENGTH_SHORT).show()
+                    true
+                }
+                MENU_MESSAGE_HIDE_AUTHOR -> {
+                    AlertDialog.Builder(this)
+                        .setTitle("Заблокировать пользователя?")
+                        .setMessage("Сообщения пользователя ${message.author} будут скрываться штатным списком игнорирования OKgamer.")
+                        .setNegativeButton("Отмена", null)
+                        .setPositiveButton("Заблокировать") { _, _ ->
+                            if (!isAuthenticated) {
+                                showLoginPage()
+                            } else {
+                                bridge.hideAuthor(message.author) { available ->
+                                    runOnUiThread {
+                                        if (available) {
+                                            Toast.makeText(
+                                                this,
+                                                "Запрос на скрытие сообщений отправлен",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                            mainHandler.postDelayed(
+                                                { refreshChat() },
+                                                SNAPSHOT_DELAY_MS
+                                            )
+                                        } else {
+                                            Toast.makeText(
+                                                this,
+                                                "Не удалось заблокировать пользователя",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .show()
+                    true
+                }
+                MENU_MESSAGE_REPORT -> {
+                    AlertDialog.Builder(this)
+                        .setTitle("Пожаловаться?")
+                        .setMessage("Отправить жалобу на сообщение пользователя ${message.author}?")
+                        .setNegativeButton("Отмена", null)
+                        .setPositiveButton("Пожаловаться") { _, _ ->
+                            if (!isAuthenticated) {
+                                showLoginPage()
+                            } else {
+                                bridge.reportMessage(message.id) { available ->
+                                    runOnUiThread {
+                                        if (!available) {
+                                            Toast.makeText(
+                                                this,
+                                                "Не удалось отправить жалобу",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .show()
+                    true
+                }
+                else -> false
+            }
+        }
+
+        menu.show()
+    }
+
+    /**
+     * Показывает список личных диалогов с поиском для выбора получателя пересылаемого сообщения.
+     *
+     * @param message Сообщение, которое требуется переслать.
+     */
+    private fun showForwardPicker(message: ChatMessage) {
+        val destinations = buildConversations().filter {
+            it.peer != null
+        }
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(8), dp(16), dp(4))
+        }
+        val search = EditText(this).apply {
+            hint = "Поиск"
+            textSize = 15f
+            setSingleLine(true)
+            setPadding(dp(13), dp(10), dp(13), dp(10))
+            background = roundedDrawable(COLOR_INPUT_BACKGROUND, 20)
+            setTextColor(COLOR_TEXT)
+            setHintTextColor(COLOR_MUTED)
+        }
+        content.addView(
+            search,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(46)
+            )
+        )
+
+        val scroll = ScrollView(this).apply {
+            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+        }
+        val options = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        scroll.addView(
+            options,
+            ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        )
+        content.addView(
+            scroll,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(340)
+            ).apply {
+                topMargin = dp(8)
+            }
+        )
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Переслать сообщение")
+            .setView(content)
+            .setNegativeButton("Отмена", null)
+            .create()
+
+        fun updateDestinations(query: String) {
+            options.removeAllViews()
+            destinations.filter {
+                it.title.contains(query, ignoreCase = true)
+            }.forEach { destination ->
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(10), 0, dp(10), 0)
+                    isClickable = true
+                    isFocusable = true
+                    setBackgroundResource(android.R.drawable.list_selector_background)
+                    setOnClickListener {
+                        dialog.dismiss()
+                        forwardMessageToConversation(message, destination)
+                    }
+                }
+                val icon = TextView(this).apply {
+                    text = destination.title.firstOrNull()?.uppercaseChar()?.toString() ?: "?"
+                    textSize = 18f
+                    gravity = Gravity.CENTER
+                    setTextColor(Color.WHITE)
+                    background = circleDrawable(avatarColor(destination.title))
+                }
+                row.addView(
+                    icon,
+                    LinearLayout.LayoutParams(dp(40), dp(40)).apply {
+                        marginEnd = dp(12)
+                    }
+                )
+                val title = TextView(this).apply {
+                    text = destination.title
+                    textSize = 15f
+                    setTextColor(COLOR_TEXT)
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                row.addView(
+                    title,
+                    LinearLayout.LayoutParams(0, dp(52), 1f)
+                )
+                options.addView(
+                    row,
+                    LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        dp(56)
+                    )
+                )
+            }
+        }
+
+        search.addTextChangedListener(
+            object : android.text.TextWatcher {
+                override fun beforeTextChanged(
+                    text: CharSequence?,
+                    start: Int,
+                    count: Int,
+                    after: Int
+                ) {
+                }
+
+                override fun onTextChanged(
+                    text: CharSequence?,
+                    start: Int,
+                    before: Int,
+                    count: Int
+                ) {
+                    updateDestinations(text?.toString().orEmpty())
+                }
+
+                override fun afterTextChanged(editable: android.text.Editable?) {
+                }
+            }
+        )
+
+        updateDestinations("")
+        dialog.show()
+    }
+
+    /**
+     * Пересылает сообщение в выбранный личный диалог через штатный обработчик отправки OKgamer.
+     *
+     * @param message Исходное сообщение.
+     * @param destination Диалог-получатель.
+     */
+    private fun forwardMessageToConversation(
+        message: ChatMessage,
+        destination: ChatConversation
+    ) {
+        val peer = destination.peer ?: return
+        if (!isAuthenticated) {
+            showLoginPage()
+            return
+        }
+
+        val body = if (message.text.isNotBlank()) {
+            message.text
+        } else if (message.html.isNotBlank()) {
+            Html.fromHtml(
+                normalizeChatHtml(message.html),
+                Html.FROM_HTML_MODE_COMPACT
+            ).toString()
+        } else {
+            ""
+        }
+        val forwardedText = buildString {
+            append("Переслано от ")
+            append(message.author)
+            if (body.isNotBlank()) {
+                append("\n")
+                append(body)
+            }
+            message.imageUrls.forEach { append("\n").append(it) }
+            message.audioUrls.forEach { append("\n").append(it) }
+        }.take(MAX_MESSAGE_LENGTH)
+
+        bridge.sendMessage(forwardedText, peer) { result ->
+            runOnUiThread {
+                Toast.makeText(
+                    this,
+                    if (result.status == "sent") "Сообщение переслано"
+                    else result.message.ifBlank { "Не удалось переслать сообщение" },
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+    /**
+     * Переключает реакцию текущего пользователя и обновляет её отображение до ответа сервера.
+     *
+     * @param message Сообщение, реакция которого переключается.
+     * @param emoji Символ выбранной реакции.
+     */
+    private fun selectMessageReaction(message: ChatMessage, emoji: String) {
+        if (!isAuthenticated || currentUsername.isBlank()) {
+            showLoginPage()
+            return
+        }
+
+        val currentMessage = allMessages.firstOrNull { it.id == message.id } ?: message
+        val currentReaction = currentMessage.reactions.firstOrNull { it.emoji == emoji }
+        val isSelected = currentReaction?.voters?.any {
+            it.equals(currentUsername, ignoreCase = true)
+        } == true
+
+        val updatedReactions = if (isSelected) {
+            currentMessage.reactions.mapNotNull { reaction ->
+                if (reaction.emoji != emoji) {
+                    reaction
+                } else {
+                    val count = (reaction.count - 1).coerceAtLeast(0)
+                    if (count == 0) {
+                        null
+                    } else {
+                        reaction.copy(
+                            count = count,
+                            voters = reaction.voters.filterNot {
+                                it.equals(currentUsername, ignoreCase = true)
+                            }
+                        )
+                    }
+                }
+            }
+        } else {
+            val updatedReaction = ChatReaction(
+                emoji = emoji,
+                count = (currentReaction?.count ?: 0) + 1,
+                voters = (currentReaction?.voters.orEmpty() + currentUsername).distinct()
+            )
+            currentMessage.reactions
+                .filterNot { it.emoji == emoji } + updatedReaction
+        }
+
+        val updatedMessage = currentMessage.copy(reactions = updatedReactions)
+
+        allMessages = allMessages.map {
+            if (it.id == updatedMessage.id) updatedMessage else it
+        }
+
+        if (isConversationOpen) {
+            renderMessages(messagesForConversation(currentConversationKey))
+        }
+        updateChatList()
+
+        bridge.reactToMessage(message.id, emoji) { available ->
+            if (!available) {
+                runOnUiThread {
+                    Toast.makeText(
+                        this,
+                        "Не удалось отправить реакцию",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    refreshChat()
+                }
+                return@reactToMessage
+            }
+
+            mainHandler.postDelayed(
+                {
+                    refreshReactionState(
+                        message.id,
+                        emoji,
+                        expectedSelected = !isSelected
+                    )
+                },
+                REACTION_REFRESH_DELAY_MS
+            )
+        }
+    }
+
+    /**
+     * Сверяет состояние выбранной реакции с сообщением из обновлённой ленты сайта.
+     *
+     * @param messageId Идентификатор сообщения, для которого переключается реакция.
+     * @param emoji Символ переключаемой реакции.
+     * @param expectedSelected Ожидаемое состояние реакции для текущего пользователя.
+     * @param attempt Номер повторного чтения данных сайта.
+     */
+    private fun refreshReactionState(
+        messageId: String,
+        emoji: String,
+        expectedSelected: Boolean,
+        attempt: Int = 0
+    ) {
+        if (isFinishing || !::bridge.isInitialized) {
+            return
+        }
+
+        bridge.loadSnapshot { snapshot ->
+            if (snapshot == null) {
+                if (attempt < REACTION_REFRESH_ATTEMPTS) {
+                    mainHandler.postDelayed(
+                        {
+                            refreshReactionState(messageId, emoji, expectedSelected, attempt + 1)
+                        },
+                        REACTION_REFRESH_RETRY_MS
+                    )
+                }
+                return@loadSnapshot
+            }
+
+            runOnUiThread {
+                val serverMessage = snapshot.messages.firstOrNull {
+                    it.id == messageId
+                }
+
+                if (serverMessage == null) {
+                    if (attempt < REACTION_REFRESH_ATTEMPTS) {
+                        mainHandler.postDelayed(
+                            {
+                                refreshReactionState(messageId, emoji, expectedSelected, attempt + 1)
+                            },
+                            REACTION_REFRESH_RETRY_MS
+                        )
+                    } else {
+                        refreshReactionFromHistory(messageId, emoji, expectedSelected)
+                    }
+                    return@runOnUiThread
+                }
+
+                val confirmedSelected = serverMessage.reactions
+                    .firstOrNull { it.emoji == emoji }
+                    ?.voters
+                    ?.any { it.equals(currentUsername, ignoreCase = true) } == true
+                val confirmed = confirmedSelected == expectedSelected
+
+                if (confirmed) {
+                    allMessages = mergeMessages(allMessages, snapshot.messages)
+                } else if (attempt < REACTION_REFRESH_ATTEMPTS) {
+                    mainHandler.postDelayed(
+                        {
+                            refreshReactionState(
+                                messageId,
+                                emoji,
+                                expectedSelected,
+                                attempt + 1
+                            )
+                        },
+                        REACTION_REFRESH_RETRY_MS
+                    )
+                    return@runOnUiThread
+                }
+
+                if (isConversationOpen) {
+                    renderMessages(messagesForConversation(currentConversationKey))
+                }
+                updateChatList()
+            }
+        }
+    }
+
+    /**
+     * Проверяет выбранное состояние реакции на серверных страницах истории.
+     *
+     * @param messageId Идентификатор сообщения, для которого переключается реакция.
+     * @param emoji Символ переключаемой реакции.
+     * @param expectedSelected Ожидаемое состояние реакции для текущего пользователя.
+     * @param page Номер страницы истории, с которой продолжается проверка.
+     */
+    private fun refreshReactionFromHistory(
+        messageId: String,
+        emoji: String,
+        expectedSelected: Boolean,
+        page: Int = 1
+    ) {
+        val lastPage = historyPage.coerceIn(1, MAX_HISTORY_PAGES)
+        if (page > lastPage || isFinishing) {
+            return
+        }
+
+        bridge.loadHistoryPage(page) { history ->
+            if (history == null) {
+                if (page < lastPage) {
+                    refreshReactionFromHistory(messageId, emoji, expectedSelected, page + 1)
+                }
+                return@loadHistoryPage
+            }
+
+            val serverMessage = history.messages.firstOrNull {
+                it.id == messageId
+            }
+
+            if (serverMessage == null) {
+                if (page < lastPage) {
+                    refreshReactionFromHistory(messageId, emoji, expectedSelected, page + 1)
+                }
+                return@loadHistoryPage
+            }
+
+            runOnUiThread {
+                val confirmedSelected = serverMessage.reactions
+                    .firstOrNull { it.emoji == emoji }
+                    ?.voters
+                    ?.any { it.equals(currentUsername, ignoreCase = true) } == true
+                val confirmed = confirmedSelected == expectedSelected
+
+                if (confirmed) {
+                    allMessages = mergeMessages(allMessages, history.messages)
+                }
+
+                if (isConversationOpen) {
+                    renderMessages(messagesForConversation(currentConversationKey))
+                }
+                updateChatList()
+            }
+        }
+    }
+
+    /**
+     * Вызывает штатную функцию ответа сайта и подготавливает текст автора или BBCode-цитату.
+     *
+     * @param author Автор сообщения, на которое формируется ответ.
+     * @param quoteText Текст сообщения для цитирования; null формирует ответ без цитаты.
+     */
+    private fun replyToMessage(author: String, quoteText: String?) {
+        if (!isAuthenticated) {
+            showLoginPage()
+            return
+        }
+
+        bridge.replyTo(author, quoteText) { text ->
             runOnUiThread {
                 replyAuthor = author
                 replyText.text = author
@@ -2125,6 +3023,83 @@ class MainActivity : Activity(), SettingsFragment.Listener {
                 composerInput.setSelection(composerInput.text.length)
             }
         }
+    }
+
+    /**
+     * Показывает список участников недавней переписки для выбора нескольких адресатов ответа.
+     *
+     * @param message Сообщение, от которого открывается групповой ответ.
+     */
+    private fun showMultipleRecipientReplyPicker(message: ChatMessage) {
+        if (!isAuthenticated) {
+            showLoginPage()
+            return
+        }
+
+        val participants = allMessages
+            .sortedByDescending(::messageOrder)
+            .asSequence()
+            .flatMap { item ->
+                if (item.isOwn) item.recipients.asSequence() else sequenceOf(item.author)
+            }
+            .filter {
+                it.isNotBlank() &&
+                    !it.equals(currentUsername, ignoreCase = true) &&
+                    !isAuthorHidden(it)
+            }
+            .distinctBy { it.lowercase(Locale.ROOT) }
+            .take(30)
+            .toList()
+
+        if (participants.size < 2) {
+            Toast.makeText(
+                this,
+                "Пока некого собрать в мини-группу 😄",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
+
+        val selected = linkedSetOf(message.author)
+        val checkedItems = participants.map {
+            it.equals(message.author, ignoreCase = true)
+        }.toBooleanArray()
+
+        AlertDialog.Builder(this)
+            .setTitle("Ответить нескольким")
+            .setMultiChoiceItems(
+                participants.map { it as CharSequence }.toTypedArray(),
+                checkedItems
+            ) { _, index, checked ->
+                if (checked) {
+                    selected.add(participants[index])
+                } else {
+                    selected.remove(participants[index])
+                }
+            }
+            .setNegativeButton("Отмена", null)
+            .setPositiveButton("Продолжить") { _, _ ->
+                val recipients = participants.filter { candidate ->
+                    selected.any { it.equals(candidate, ignoreCase = true) }
+                }
+
+                if (recipients.size < 2) {
+                    Toast.makeText(
+                        this,
+                        "Для группового ответа выбери хотя бы двух собеседников",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    return@setPositiveButton
+                }
+
+                val replyTarget = recipients.joinToString(", ")
+                replyAuthor = replyTarget
+                replyText.text = replyTarget
+                replyPanel.visibility = View.VISIBLE
+                setComposerValue("")
+                composerInput.requestFocus()
+            }
+            .show()
     }
 
     /**
@@ -2232,10 +3207,16 @@ class MainActivity : Activity(), SettingsFragment.Listener {
 
         val peers = LinkedHashMap<String, String>()
         allMessages.forEach { message ->
-            val peer = if (message.isOwn) message.replyTo else message.author
+            val recipients = if (message.isOwn) {
+                message.recipients
+            } else {
+                listOf(message.author)
+            }
 
-            if (peer.isNotBlank() && !peer.equals(currentUsername, ignoreCase = true)) {
-                peers.putIfAbsent(conversationKey(peer), peer)
+            recipients.forEach { peer ->
+                if (peer.isNotBlank() && !peer.equals(currentUsername, ignoreCase = true)) {
+                    peers.putIfAbsent(conversationKey(peer), peer)
+                }
             }
         }
 
@@ -2345,7 +3326,7 @@ class MainActivity : Activity(), SettingsFragment.Listener {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(14), dp(10), dp(16), dp(10))
             minimumHeight = dp(76)
-            setBackgroundColor(COLOR_STATUS_BACKGROUND)
+            setBackgroundColor(conversationRowBackground())
             isClickable = true
             isFocusable = true
             tag = conversation.key
@@ -2357,12 +3338,14 @@ class MainActivity : Activity(), SettingsFragment.Listener {
             } ?: conversation.lastMessage
         } ?: conversation.lastMessage
 
+        val avatar = createAvatar(
+            conversation.peer ?: "OKGAMER",
+            avatarMessage?.avatarUrl.orEmpty(),
+            52
+        )
+
         row.addView(
-            createAvatar(
-                conversation.peer ?: "OKGAMER",
-                avatarMessage?.avatarUrl.orEmpty(),
-                52
-            ),
+            avatar,
             LinearLayout.LayoutParams(dp(52), dp(52)).apply {
                 marginEnd = dp(12)
             }
@@ -2410,6 +3393,11 @@ class MainActivity : Activity(), SettingsFragment.Listener {
         val time = TextView(this).apply {
             textSize = 11f
             setTextColor(COLOR_MUTED)
+            setSingleLine(true)
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            includeFontPadding = false
+            gravity = Gravity.END
         }
 
         metadataColumn.addView(time)
@@ -2426,10 +3414,23 @@ class MainActivity : Activity(), SettingsFragment.Listener {
     }
 
     /**
+     * Возвращает полупрозрачный цвет строки диалога для отображения обоев под её содержимым.
+     */
+    private fun conversationRowBackground(): Int {
+        return Color.argb(
+            192,
+            Color.red(COLOR_STATUS_BACKGROUND),
+            Color.green(COLOR_STATUS_BACKGROUND),
+            Color.blue(COLOR_STATUS_BACKGROUND)
+        )
+    }
+
+    /**
      * Применяет актуальные данные диалога к существующей строке списка без пересоздания её представлений.
      */
     private fun updateConversationRow(row: View, conversation: ChatConversation) {
         row.tag = conversation.key
+        row.setBackgroundColor(conversationRowBackground())
         row.setOnClickListener {
             openConversation(conversation)
         }
@@ -2444,7 +3445,7 @@ class MainActivity : Activity(), SettingsFragment.Listener {
 
         val metadataColumn = rowContainer.getChildAt(2) as LinearLayout
         val time = metadataColumn.getChildAt(0) as TextView
-        time.text = conversation.lastMessage?.time.orEmpty()
+        time.text = formatMessageTime(conversation.lastMessage?.time.orEmpty())
 
         val unreadBadge = metadataColumn.getChildAt(1) as? TextView
         if (conversation.unreadCount > 0) {
@@ -2482,13 +3483,24 @@ class MainActivity : Activity(), SettingsFragment.Listener {
     }
 
     /**
+     * Приводит время сообщения к одной строке для пузырьков и списка диалогов.
+     *
+     * @param value Исходная строка времени из ленты сайта.
+     * @return Время с единичными пробелами без переносов строк.
+     */
+    private fun formatMessageTime(value: String): String {
+        return value.replace(Regex("\\s+"), " ").trim()
+    }
+
+    /**
      * Формирует короткое превью сообщения для списка диалогов без префикса адресата.
+     *
+     * @param message Сообщение, отображаемое в превью диалога.
+     * @return Одна строка с автором и текстом сообщения.
      */
     private fun conversationPreview(message: ChatMessage): String {
-        val body = if (message.replyTo.isNotBlank()) {
-            message.text.removePrefix(message.replyTo + ",").trim()
-        } else {
-            message.text.trim()
+        val body = message.recipients.fold(message.text) { text, recipient ->
+            text.removePrefix(recipient + ",").trim()
         }
         val prefix = if (message.isOwn) "Вы: " else message.author + ": "
         return prefix + body.replace('\n', ' ')
@@ -2519,9 +3531,15 @@ class MainActivity : Activity(), SettingsFragment.Listener {
         }
 
         composerInput.hint = conversation.peer?.let { "Сообщение для $it" } ?: "Сообщение…"
+        applyChatWallpaper()
         clearReply()
         isFirstRender = true
         historyLoadButton.visibility = if (historyHasMore) View.VISIBLE else View.GONE
+        chatReadState.restoreUnreadMessageIds(
+            currentUsername,
+            conversation.key,
+            conversation.messages
+        )
         renderMessages(conversation.messages, animateNewMessages = false)
         markConversationAsRead(conversation.key)
         updateChatList()
@@ -2572,7 +3590,7 @@ class MainActivity : Activity(), SettingsFragment.Listener {
      */
     private fun isMessageInConversation(message: ChatMessage, peer: String): Boolean {
         return if (message.isOwn) {
-            message.replyTo.equals(peer, ignoreCase = true)
+            message.isAddressedTo(peer)
         } else {
             message.author.equals(peer, ignoreCase = true)
         }
@@ -2596,16 +3614,116 @@ class MainActivity : Activity(), SettingsFragment.Listener {
             appVisible = isActivityVisible
         )
 
-        personalMessages.forEach { message ->
-            ChatNotificationCenter.showPrivateMessage(this, message)
+        if (personalMessages.isNotEmpty()) {
+            ChatNotificationCenter.showPrivateMessages(this, personalMessages)
         }
     }
 
     /**
-     * Сохраняет нулевой счётчик непрочитанного для открытого диалога.
+     * Отмечает просмотренные сообщения прочитанными, пересчитывает счётчики и закрывает их уведомления.
+     *
+     * @param key Ключ общей ленты или личного диалога.
      */
     private fun markConversationAsRead(key: String) {
+        val unreadIds = chatReadState.unreadMessageIds(currentUsername, key)
+
+        if (key == GENERAL_CONVERSATION_KEY) {
+            currentMessages
+                .filter { message ->
+                    !message.isOwn && message.isAddressedTo(currentUsername)
+                }
+                .groupBy { it.author }
+                .forEach { (peer, messages) ->
+                    val peerKey = conversationKey(peer)
+                    chatReadState.restoreUnreadMessageIds(
+                        currentUsername,
+                        peerKey,
+                        allMessages.filter { isMessageInConversation(it, peer) }
+                    )
+                    chatReadState.markMessagesAsRead(
+                        currentUsername,
+                        peerKey,
+                        messages.mapTo(LinkedHashSet()) { it.id }
+                    )
+                    ChatNotificationCenter.clearPrivateMessageNotification(this, peer)
+                }
+        } else if (key.startsWith("peer:")) {
+            ChatNotificationCenter.clearPrivateMessageNotification(
+                this,
+                key.removePrefix("peer:")
+            )
+        }
+
         chatReadState.markAsRead(currentUsername, key)
+
+        if (key == currentConversationKey && isConversationOpen) {
+            animateMessagesRead(unreadIds)
+        }
+    }
+
+    /**
+     * Анимирует переход непрочитанных сообщений в обычное оформление прочитанной переписки.
+     *
+     * @param messageIds Идентификаторы сообщений, просмотренных при открытии диалога.
+     */
+    private fun animateMessagesRead(messageIds: Set<String>) {
+        if (messageIds.isEmpty()) {
+            return
+        }
+
+        messagesContainer.post {
+            messageIds.forEach { messageId ->
+                val row = messagesContainer.findViewWithTag<View>(messageId)
+                    ?: return@forEach
+                val message = currentMessages.firstOrNull { it.id == messageId }
+                    ?: return@forEach
+                val rowContainer = row as? ViewGroup ?: return@forEach
+                val bubble = rowContainer.getChildAt(rowContainer.childCount - 1) as? LinearLayout
+                    ?: return@forEach
+                val (color, borderColor) = messageBubbleColors(message)
+                val currentBackground = bubble.background ?: return@forEach
+                val transition = android.graphics.drawable.TransitionDrawable(
+                    arrayOf(
+                        currentBackground,
+                        messageBubbleDrawable(
+                            color = color,
+                            borderColor = borderColor,
+                            isOutgoing = message.isOwn
+                        )
+                    )
+                ).apply {
+                    isCrossFadeEnabled = true
+                }
+
+                bubble.background = transition
+                transition.startTransition(MESSAGE_READ_ANIMATION_MS.toInt())
+
+                bubble.findViewWithTag<View>(MESSAGE_UNREAD_INDICATOR_TAG)?.let { indicator ->
+                    indicator.animate()
+                        .alpha(0f)
+                        .scaleX(0.4f)
+                        .scaleY(0.4f)
+                        .setDuration(MESSAGE_READ_ANIMATION_MS)
+                        .withEndAction {
+                            (indicator.parent as? ViewGroup)?.removeView(indicator)
+                        }
+                        .start()
+                }
+
+                bubble.animate()
+                    .scaleX(1.025f)
+                    .scaleY(1.025f)
+                    .setDuration(MESSAGE_READ_ANIMATION_MS / 2)
+                    .withEndAction {
+                        bubble.animate()
+                            .scaleX(1f)
+                            .scaleY(1f)
+                            .setDuration(MESSAGE_READ_ANIMATION_MS / 2)
+                            .start()
+                    }
+                    .start()
+            }
+        }
     }
 
     /**
@@ -3197,6 +4315,7 @@ class MainActivity : Activity(), SettingsFragment.Listener {
             toolbarTitle.text = "Чаты"
         }
 
+        applyChatWallpaper()
         updateAccountStatus()
         updateChatList()
         refreshChatMediaIfNeeded()
@@ -3257,6 +4376,23 @@ class MainActivity : Activity(), SettingsFragment.Listener {
     }
 
     /**
+     * Обновляет фон только открытой переписки, сохраняя список диалогов на однотонной подложке.
+     */
+    override fun onWallpaperChanged() {
+        if (!isSettingsOpen && isConversationOpen) {
+            applyChatWallpaper()
+        }
+    }
+
+    /**
+     * Устанавливает выбранное изображение или градиент только на область сообщений открытой переписки.
+     */
+    private fun applyChatWallpaper() {
+        (chatListPanel.getChildAt(0) as? ScrollView)?.setBackgroundColor(COLOR_BACKGROUND)
+        messagesScroll.background = chatWallpaperDrawable()
+    }
+
+    /**
      * Применяет выбранную палитру к существующим экранам без пересоздания WebView и его сессии.
      */
     override fun onAppearanceChanged() {
@@ -3274,7 +4410,7 @@ class MainActivity : Activity(), SettingsFragment.Listener {
         chatListPanel.setBackgroundColor(COLOR_BACKGROUND)
         conversationPanel.setBackgroundColor(COLOR_BACKGROUND)
         chatListContainer.setBackgroundColor(Color.TRANSPARENT)
-        messagesScroll.background = chatWallpaperDrawable()
+        applyChatWallpaper()
         statusText.setTextColor(COLOR_MUTED)
         (statusText.parent as? View)?.setBackgroundColor(COLOR_STATUS_BACKGROUND)
 
@@ -3452,6 +4588,200 @@ class MainActivity : Activity(), SettingsFragment.Listener {
         updatingComposer = false
         bridge.setComposerText(value)
         updateSendButton()
+    }
+
+    /**
+     * Загружает штатный список смайликов iChat и отображает его в нативном окне выбора.
+     */
+    private fun showSmileyPicker() {
+        if (!isAuthenticated) {
+            showLoginPage()
+            return
+        }
+
+        bridge.loadSmileys { smileys ->
+            runOnUiThread {
+                if (smileys.isEmpty()) {
+                    Toast.makeText(
+                        this,
+                        "Не удалось загрузить список смайликов",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    return@runOnUiThread
+                }
+
+                val grid = android.widget.GridLayout(this).apply {
+                    columnCount = 5
+                    setPadding(dp(6), dp(6), dp(6), dp(6))
+                }
+
+                smileys.forEach { smiley ->
+                    val preview = ImageView(this).apply {
+                        scaleType = ImageView.ScaleType.CENTER_INSIDE
+                        contentDescription = smiley.code
+                    }
+
+                    val label = TextView(this).apply {
+                        text = smiley.code
+                        textSize = 9f
+                        gravity = Gravity.CENTER
+                        setTextColor(COLOR_TEXT)
+                        maxLines = 1
+                    }
+
+                    val cell = LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        gravity = Gravity.CENTER
+                        setPadding(dp(3), dp(3), dp(3), dp(3))
+                        background = roundedDrawable(COLOR_BUTTON_LIGHT, 8)
+                        setOnClickListener {
+                            insertComposerSmiley(smiley)
+                        }
+                    }
+
+                    cell.addView(
+                        preview,
+                        LinearLayout.LayoutParams(dp(42), dp(42))
+                    )
+                    cell.addView(
+                        label,
+                        LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        )
+                    )
+
+                    grid.addView(
+                        cell,
+                        android.widget.GridLayout.LayoutParams().apply {
+                            width = dp(58)
+                            height = dp(64)
+                            setMargins(dp(2), dp(2), dp(2), dp(2))
+                        }
+                    )
+
+                    loadSmileyPreview(smiley.imageUrl, preview)
+                }
+
+                val scrollView = ScrollView(this).apply {
+                    isFillViewport = true
+                    addView(grid)
+                }
+
+                AlertDialog.Builder(this)
+                    .setTitle("Смайлики")
+                    .setView(scrollView)
+                    .setNegativeButton("Закрыть", null)
+                    .show()
+            }
+        }
+    }
+
+    /**
+     * Вставляет выбранный смайлик в нативный редактор через обработчик iChat_smiley.
+     *
+     * @param smiley Смайлик из штатного списка сайта.
+     */
+    private fun insertComposerSmiley(smiley: ChatSmiley) {
+        val text = composerInput.text?.toString().orEmpty()
+        val selectionStart = composerInput.selectionStart.coerceIn(0, text.length)
+        val selectionEnd = composerInput.selectionEnd.coerceIn(selectionStart, text.length)
+
+        bridge.insertSmiley(
+            smileyCode = smiley.code,
+            text = text,
+            selectionStart = selectionStart,
+            selectionEnd = selectionEnd
+        ) { insertion ->
+            runOnUiThread {
+                if (insertion == null) {
+                    Toast.makeText(
+                        this,
+                        "Штатный обработчик смайликов недоступен",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    return@runOnUiThread
+                }
+
+                updatingComposer = true
+                composerInput.setText(insertion.text)
+
+                val newSelectionStart = insertion.selectionStart.coerceIn(
+                    0,
+                    composerInput.text.length
+                )
+                val newSelectionEnd = insertion.selectionEnd.coerceIn(
+                    newSelectionStart,
+                    composerInput.text.length
+                )
+
+                composerInput.setSelection(newSelectionStart, newSelectionEnd)
+                updatingComposer = false
+                updateSendButton()
+            }
+        }
+    }
+
+    /**
+     * Загружает GIF смайлика из медиакэша или с сайта и отображает его в элементе списка.
+     *
+     * @param url Адрес GIF-изображения смайлика.
+     * @param target ImageView для предварительного просмотра.
+     */
+    private fun loadSmileyPreview(url: String, target: ImageView) {
+        target.tag = url
+
+        imageExecutor.execute {
+            val cachedLease = mediaCache.acquire(url)
+            val drawable = try {
+                if (cachedLease != null) {
+                    decodeMediaDrawable(cachedLease.file)
+                } else {
+                    val content = downloadRemoteBytes(url, MAX_INLINE_IMAGE_DOWNLOAD_BYTES)
+                    if (content != null) {
+                        val cachedFile = mediaCache.put(url, content)
+                        if (cachedFile != null) {
+                            decodeMediaDrawable(cachedFile)
+                        } else {
+                            val movie = if (mediaCache.areAnimationsEnabled()) {
+                                android.graphics.Movie.decodeByteArray(
+                                    content,
+                                    0,
+                                    content.size
+                                )
+                            } else {
+                                null
+                            }
+
+                            if (movie != null) {
+                                AnimatedGifDrawable(movie)
+                            } else {
+                                BitmapFactory.decodeByteArray(
+                                    content,
+                                    0,
+                                    content.size
+                                )?.let { BitmapDrawable(resources, it) }
+                            }
+                        }
+                    } else {
+                        null
+                    }
+                }
+            } catch (exception: Exception) {
+                null
+            } finally {
+                cachedLease?.close()
+            }
+
+            if (drawable != null) {
+                mainHandler.post {
+                    if (target.tag == url) {
+                        target.setImageDrawable(drawable)
+                        startDrawableAnimation(drawable)
+                    }
+                }
+            }
+        }
     }
 
     /**
@@ -3749,6 +5079,7 @@ class MainActivity : Activity(), SettingsFragment.Listener {
         outState.putBoolean(STATE_SETTINGS_OPEN, isSettingsOpen)
         outState.putBoolean(STATE_CONVERSATION_OPEN, isConversationOpen)
         outState.putString(STATE_CONVERSATION_PEER, currentConversationPeer)
+        outState.putString(STATE_CONVERSATION_KEY, currentConversationKey)
         super.onSaveInstanceState(outState)
     }
 
@@ -3816,9 +5147,11 @@ class MainActivity : Activity(), SettingsFragment.Listener {
 
         if (restoreConversationOpen) {
             val conversations = buildConversations()
-            val conversation = conversations.firstOrNull { item ->
+            val conversation = conversations.firstOrNull {
+                it.key == restoreConversationKey
+            } ?: conversations.firstOrNull { item ->
                 item.peer.equals(restoreConversationPeer, ignoreCase = true)
-            } ?: conversations.first()
+            } ?: conversations.first { it.isGeneral }
 
             openConversation(conversation)
         }
@@ -3948,13 +5281,10 @@ class MainActivity : Activity(), SettingsFragment.Listener {
     }
 
     /**
-     * Создаёт градиентный фон переписки для выбранной цветовой схемы.
+     * Возвращает выбранное изображение фона переписки или градиент текущей темы.
      */
     private fun chatWallpaperDrawable(): Drawable {
-        return GradientDrawable(
-            GradientDrawable.Orientation.TL_BR,
-            intArrayOf(palette.wallpaperStart, palette.wallpaperEnd)
-        )
+        return ChatAppearance.wallpaperDrawable(this)
     }
 
     /**
@@ -3968,31 +5298,17 @@ class MainActivity : Activity(), SettingsFragment.Listener {
     private fun messageBubbleDrawable(
         color: Int,
         borderColor: Int,
-        isOutgoing: Boolean
+        isOutgoing: Boolean,
+        isUnread: Boolean = false
     ): GradientDrawable {
-        return GradientDrawable().apply {
-            setColor(color)
-            setStroke(dp(1), borderColor)
-            val radius = dp(15).toFloat()
-            val tailRadius = dp(5).toFloat()
-            setCornerRadii(
-                if (isOutgoing) {
-                    floatArrayOf(
-                        radius, radius,
-                        radius, radius,
-                        tailRadius, tailRadius,
-                        radius, radius
-                    )
-                } else {
-                    floatArrayOf(
-                        radius, radius,
-                        radius, radius,
-                        radius, radius,
-                        tailRadius, tailRadius
-                    )
-                }
-            )
-        }
+        return ChatAppearance.messageBubbleDrawable(
+            context = this,
+            colors = palette,
+            color = color,
+            borderColor = borderColor,
+            isOutgoing = isOutgoing,
+            isUnread = isUnread
+        )
     }
 
     private companion object {
@@ -4004,6 +5320,11 @@ class MainActivity : Activity(), SettingsFragment.Listener {
         const val CHAT_LIST_ANIMATION_MS = 260L
         const val MESSAGE_INSERT_ANIMATION_MS = 220L
         const val MESSAGE_INSERT_INTERVAL_MS = 240L
+        const val MESSAGE_READ_ANIMATION_MS = 320L
+        const val REACTION_REFRESH_DELAY_MS = 1200L
+        const val REACTION_REFRESH_RETRY_MS = 900L
+        const val REACTION_REFRESH_ATTEMPTS = 2
+        const val MESSAGE_UNREAD_INDICATOR_TAG = "message_unread_indicator"
         const val BOTTOM_FOLLOW_THRESHOLD_DP = 48
         const val GENERAL_CONVERSATION_KEY = "general"
         const val SNAPSHOT_DELAY_MS = 650L
@@ -4023,10 +5344,17 @@ class MainActivity : Activity(), SettingsFragment.Listener {
         const val MENU_IMAGE = 1
         const val MENU_AUDIO = 2
 
+        const val MENU_MESSAGE_REPLY = 10
+        const val MENU_MESSAGE_QUOTE = 11
+        const val MENU_MESSAGE_COPY = 12
+        const val MENU_MESSAGE_HIDE_AUTHOR = 14
+        const val MENU_MESSAGE_REPORT = 15
+
         const val STATE_LOGIN_MODE = "login_mode"
         const val STATE_SETTINGS_OPEN = "settings_open"
         const val STATE_CONVERSATION_OPEN = "conversation_open"
         const val STATE_CONVERSATION_PEER = "conversation_peer"
+        const val STATE_CONVERSATION_KEY = "conversation_key"
         const val NOTIFICATION_PREFERENCES = "notification_permission"
         const val NOTIFICATION_PERMISSION_REQUESTED = "permission_requested"
         const val MAX_MESSAGE_LENGTH = 450

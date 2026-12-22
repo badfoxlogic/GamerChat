@@ -1,7 +1,18 @@
 package com.rokkystudio.okgamerchat
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorFilter
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
+import android.graphics.Paint
+import android.graphics.PixelFormat
+import android.graphics.RectF
+import android.graphics.drawable.Drawable
+import android.graphics.drawable.GradientDrawable
 
 /**
  * Хранит выбранный режим оформления и цветовую схему чата.
@@ -20,9 +31,42 @@ internal object ChatAppearance {
     const val STYLE_FOREST = "forest"
     const val STYLE_LAVENDER = "lavender"
 
+    const val WALLPAPER_NONE = "none"
+    const val WALLPAPER_01 = "wallpaper_01"
+    const val WALLPAPER_02 = "wallpaper_02"
+    const val WALLPAPER_03 = "wallpaper_03"
+    const val WALLPAPER_04 = "wallpaper_04"
+    const val WALLPAPER_05 = "wallpaper_05"
+
     private const val PREFERENCES_NAME = "chat_appearance"
     private const val PREFERENCE_MODE = "mode"
     private const val PREFERENCE_STYLE = "style"
+    private const val PREFERENCE_WALLPAPER = "wallpaper"
+    private const val PREFERENCE_WALLPAPER_BRIGHTNESS = "wallpaper_brightness"
+    private const val PREFERENCE_WALLPAPER_CONTRAST = "wallpaper_contrast"
+    private const val MAX_WALLPAPER_DECODE_DIMENSION = 1440
+
+    /**
+     * Описывает встроенный фон переписки.
+     *
+     * @property id Идентификатор фона, сохраняемый в настройках.
+     * @property title Название фона в галерее.
+     * @property resourceId Идентификатор изображения Android или null для цветового фона.
+     */
+    data class WallpaperOption(
+        val id: String,
+        val title: String,
+        val resourceId: Int?
+    )
+
+    val WALLPAPER_OPTIONS = listOf(
+        WallpaperOption(WALLPAPER_NONE, "Без изображения", null),
+        WallpaperOption(WALLPAPER_01, "Фон 1", R.drawable.chat_wallpaper_01),
+        WallpaperOption(WALLPAPER_02, "Фон 2", R.drawable.chat_wallpaper_02),
+        WallpaperOption(WALLPAPER_03, "Фон 3", R.drawable.chat_wallpaper_03),
+        WallpaperOption(WALLPAPER_04, "Фон 4", R.drawable.chat_wallpaper_04),
+        WallpaperOption(WALLPAPER_05, "Фон 5", R.drawable.chat_wallpaper_05)
+    )
 
     /**
      * Содержит цвета интерфейса для выбранного режима и оформления переписки.
@@ -125,15 +169,287 @@ internal object ChatAppearance {
     }
 
     /**
-     * Создаёт палитру экранов и сообщений для выбранного режима и цветовой схемы.
+     * Возвращает сохранённый фон переписки.
+     *
+     * @param context Контекст приложения.
+     * @return Идентификатор выбранного изображения или WALLPAPER_NONE.
+     */
+    fun wallpaper(context: Context): String {
+        val selected = preferences(context).getString(
+            PREFERENCE_WALLPAPER,
+            WALLPAPER_NONE
+        ) ?: WALLPAPER_NONE
+
+        return if (WALLPAPER_OPTIONS.any { it.id == selected }) {
+            selected
+        } else {
+            WALLPAPER_NONE
+        }
+    }
+
+    /**
+     * Сохраняет выбранный фон переписки.
+     *
+     * @param context Контекст приложения.
+     * @param wallpaperId Идентификатор одного из элементов WALLPAPER_OPTIONS.
+     */
+    fun setWallpaper(context: Context, wallpaperId: String) {
+        require(WALLPAPER_OPTIONS.any { it.id == wallpaperId })
+        preferences(context).edit().putString(PREFERENCE_WALLPAPER, wallpaperId).apply()
+    }
+
+    /**
+     * Возвращает сохранённую яркость изображения фона.
+     *
+     * @param context Контекст приложения.
+     * @return Значение яркости от 0 до 200; 100 соответствует исходному изображению.
+     */
+    fun wallpaperBrightness(context: Context): Int {
+        return preferences(context).getInt(PREFERENCE_WALLPAPER_BRIGHTNESS, 100)
+            .coerceIn(0, 200)
+    }
+
+    /**
+     * Сохраняет яркость изображения фона.
+     *
+     * @param context Контекст приложения.
+     * @param brightness Значение яркости от 0 до 200.
+     */
+    fun setWallpaperBrightness(context: Context, brightness: Int) {
+        preferences(context).edit()
+            .putInt(PREFERENCE_WALLPAPER_BRIGHTNESS, brightness.coerceIn(0, 200))
+            .apply()
+    }
+
+    /**
+     * Возвращает сохранённую контрастность изображения фона.
+     *
+     * @param context Контекст приложения.
+     * @return Значение контрастности от 0 до 200; 100 соответствует исходному изображению.
+     */
+    fun wallpaperContrast(context: Context): Int {
+        return preferences(context).getInt(PREFERENCE_WALLPAPER_CONTRAST, 100)
+            .coerceIn(0, 200)
+    }
+
+    /**
+     * Сохраняет контрастность изображения фона.
+     *
+     * @param context Контекст приложения.
+     * @param contrast Значение контрастности от 0 до 200.
+     */
+    fun setWallpaperContrast(context: Context, contrast: Int) {
+        preferences(context).edit()
+            .putInt(PREFERENCE_WALLPAPER_CONTRAST, contrast.coerceIn(0, 200))
+            .apply()
+    }
+
+    /**
+     * Создаёт фон переписки с выбранным изображением, яркостью и контрастностью.
+     *
+     * При выборе WALLPAPER_NONE используется градиент текущей цветовой схемы.
+     * Все параметры изображения берутся из сохранённых настроек приложения.
+     *
+     * @param context Контекст приложения.
+     * @param wallpaperId Идентификатор фона; по умолчанию используется сохранённый фон.
+     * @param maxDimension Максимальная сторона декодируемого изображения в пикселях.
+     * @return Изображение с центральным кадрированием и цветовыми настройками либо градиент темы.
+     */
+    fun wallpaperDrawable(
+        context: Context,
+        wallpaperId: String = wallpaper(context),
+        maxDimension: Int = MAX_WALLPAPER_DECODE_DIMENSION
+    ): Drawable {
+        val option = WALLPAPER_OPTIONS.firstOrNull { it.id == wallpaperId }
+            ?: WALLPAPER_OPTIONS.first()
+        val resourceId = option.resourceId
+        val drawable = if (resourceId == null) {
+            val colors = palette(context)
+            GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                intArrayOf(colors.wallpaperStart, colors.wallpaperEnd)
+            )
+        } else {
+            val bounds = BitmapFactory.Options().apply {
+                inJustDecodeBounds = true
+            }
+            BitmapFactory.decodeResource(context.resources, resourceId, bounds)
+
+            var sampleSize = 1
+            while (
+                maxOf(bounds.outWidth / sampleSize, bounds.outHeight / sampleSize) >
+                maxDimension
+            ) {
+                sampleSize *= 2
+            }
+
+            val options = BitmapFactory.Options().apply {
+                inSampleSize = sampleSize
+                inPreferredConfig = Bitmap.Config.RGB_565
+            }
+            val bitmap = BitmapFactory.decodeResource(context.resources, resourceId, options)
+                ?: return wallpaperDrawable(context, WALLPAPER_NONE, maxDimension)
+
+            CenterCropDrawable(bitmap)
+        }
+
+        return applyWallpaperAdjustments(
+            drawable,
+            wallpaperBrightness(context),
+            wallpaperContrast(context)
+        )
+    }
+
+    /**
+     * Применяет яркость и контрастность к растровому или градиентному фону.
+     *
+     * @param drawable Исходное изображение или градиент.
+     * @param brightness Яркость от 0 до 200.
+     * @param contrast Контрастность от 0 до 200.
+     * @return Drawable с матрицей цветовой коррекции.
+     */
+    /**
+     * Создаёт цветовой фильтр яркости и контрастности фона.
+     *
+     * @param brightness Яркость от 0 до 200.
+     * @param contrast Контрастность от 0 до 200.
+     * @return Фильтр цветовой коррекции с сохранением прозрачности изображения.
+     */
+    fun wallpaperColorFilter(brightness: Int, contrast: Int): ColorFilter {
+        val contrastFactor = contrast.coerceIn(0, 200) / 100f
+        val brightnessOffset = (brightness.coerceIn(0, 200) - 100) * 1.28f
+        val offset = (1f - contrastFactor) * 128f + brightnessOffset
+        val colorMatrix = ColorMatrix(
+            floatArrayOf(
+                contrastFactor, 0f, 0f, 0f, offset,
+                0f, contrastFactor, 0f, 0f, offset,
+                0f, 0f, contrastFactor, 0f, offset,
+                0f, 0f, 0f, 1f, 0f
+            )
+        )
+
+        return ColorMatrixColorFilter(colorMatrix)
+    }
+
+    /**
+     * Применяет сохранённые настройки цветовой коррекции к изображению или градиенту фона.
+     *
+     * @param drawable Исходное изображение или градиент.
+     * @param brightness Яркость от 0 до 200.
+     * @param contrast Контрастность от 0 до 200.
+     * @return Drawable с матрицей цветовой коррекции.
+     */
+    private fun applyWallpaperAdjustments(
+        drawable: Drawable,
+        brightness: Int,
+        contrast: Int
+    ): Drawable {
+        drawable.colorFilter = wallpaperColorFilter(brightness, contrast)
+        return drawable
+    }
+
+    /**
+     * Создаёт градиентный фон пузырька сообщения в стиле выбранной цветовой схемы.
+     *
+     * @param context Контекст приложения для расчёта размеров.
+     * @param colors Палитра текущего оформления.
+     * @param color Базовый цвет пузырька.
+     * @param borderColor Цвет границы пузырька.
+     * @param isOutgoing Признак исходящего сообщения.
+     * @param isUnread Признак непрочитанного сообщения.
+     * @return Градиентный фон пузырька с закруглением и угловым акцентом.
+     */
+    fun messageBubbleDrawable(
+        context: Context,
+        colors: Palette,
+        color: Int,
+        borderColor: Int,
+        isOutgoing: Boolean,
+        isUnread: Boolean = false
+    ): GradientDrawable {
+        val intensity = if (isUnread) 1.45f else 1f
+        val startTarget = if (isOutgoing) colors.accent else colors.background
+        val endTarget = if (isOutgoing) colors.accentDark else colors.background
+        val startRatio = (if (isOutgoing) 0.30f else 0.025f) * intensity
+        val endRatio = (if (isOutgoing) 0.20f else 0.065f) * intensity
+        val density = context.resources.displayMetrics.density
+        val radius = 18f * density
+        val tailRadius = 6f * density
+
+        return GradientDrawable(
+            GradientDrawable.Orientation.TL_BR,
+            intArrayOf(
+                blendBubbleColors(color, startTarget, startRatio),
+                blendBubbleColors(color, endTarget, endRatio)
+            )
+        ).apply {
+            setStroke(
+                (if (isUnread) 2f else 1f).times(density).toInt().coerceAtLeast(1),
+                if (isUnread) colors.accent else borderColor
+            )
+            setCornerRadii(
+                if (isOutgoing) {
+                    floatArrayOf(
+                        radius, radius,
+                        radius, radius,
+                        tailRadius, tailRadius,
+                        radius, radius
+                    )
+                } else {
+                    floatArrayOf(
+                        radius, radius,
+                        radius, radius,
+                        radius, radius,
+                        tailRadius, tailRadius
+                    )
+                }
+            )
+        }
+    }
+
+    /**
+     * Смешивает цвета градиента пузырька с сохранением исходной прозрачности.
+     *
+     * @param color Исходный цвет сообщения.
+     * @param target Цвет направления градиента.
+     * @param ratio Доля целевого цвета в диапазоне от 0 до 1.
+     * @return Цвет промежуточной точки градиента.
+     */
+    private fun blendBubbleColors(color: Int, target: Int, ratio: Float): Int {
+        val amount = ratio.coerceIn(0f, 1f)
+        val inverse = 1f - amount
+
+        return Color.argb(
+            (Color.alpha(color) * inverse + Color.alpha(target) * amount).toInt(),
+            (Color.red(color) * inverse + Color.red(target) * amount).toInt(),
+            (Color.green(color) * inverse + Color.green(target) * amount).toInt(),
+            (Color.blue(color) * inverse + Color.blue(target) * amount).toInt()
+        )
+    }
+
+    /**
+     * Создаёт палитру экранов и сообщений для сохранённого режима и цветовой схемы.
      *
      * @param context Контекст приложения.
      * @return Набор цветов для построения интерфейса.
      */
     fun palette(context: Context): Palette {
+        return palette(context, style(context))
+    }
+
+    /**
+     * Создаёт палитру экранов и сообщений для указанной цветовой схемы и сохранённого режима.
+     *
+     * @param context Контекст приложения.
+     * @param styleId Идентификатор цветовой схемы из набора STYLES.
+     * @return Набор цветов для предварительного просмотра выбранной схемы.
+     */
+    fun palette(context: Context, styleId: String): Palette {
+        require(styleId in STYLES)
+
         val dark = mode(context) == MODE_DARK
 
-        return when (style(context)) {
+        return when (styleId) {
             STYLE_OCEAN -> if (dark) {
                 palette(
                     "#173247", "#102536", "#25445D", "#4BA7C8", "#73C5DF",
@@ -302,4 +618,80 @@ internal object ChatAppearance {
         STYLE_FOREST,
         STYLE_LAVENDER
     )
+}
+
+/**
+ * Отображает растровое изображение фона с центральным кадрированием под размеры области.
+ *
+ * @property bitmap Декодированное изображение фона.
+ */
+private class CenterCropDrawable(
+    private val bitmap: Bitmap
+) : Drawable() {
+
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+
+    /**
+     * Рисует изображение с сохранением пропорций и заполнением всех границ Drawable.
+     */
+    override fun draw(canvas: Canvas) {
+        val bounds = bounds
+        if (bounds.width() <= 0 || bounds.height() <= 0) {
+            return
+        }
+
+        val scale = maxOf(
+            bounds.width().toFloat() / bitmap.width,
+            bounds.height().toFloat() / bitmap.height
+        )
+        val width = bitmap.width * scale
+        val height = bitmap.height * scale
+        val left = bounds.centerX() - width / 2f
+        val top = bounds.centerY() - height / 2f
+
+        canvas.drawBitmap(
+            bitmap,
+            null,
+            RectF(left, top, left + width, top + height),
+            paint
+        )
+    }
+
+    /**
+     * Возвращает исходную ширину декодированного изображения.
+     */
+    override fun getIntrinsicWidth(): Int {
+        return bitmap.width
+    }
+
+    /**
+     * Возвращает исходную высоту декодированного изображения.
+     */
+    override fun getIntrinsicHeight(): Int {
+        return bitmap.height
+    }
+
+    /**
+     * Устанавливает прозрачность изображения.
+     */
+    override fun setAlpha(alpha: Int) {
+        paint.alpha = alpha
+        invalidateSelf()
+    }
+
+    /**
+     * Устанавливает цветовой фильтр изображения.
+     */
+    override fun setColorFilter(colorFilter: ColorFilter?) {
+        paint.colorFilter = colorFilter
+        invalidateSelf()
+    }
+
+    /**
+     * Возвращает формат непрозрачного растрового изображения.
+     */
+    @Suppress("DEPRECATION")
+    override fun getOpacity(): Int {
+        return PixelFormat.OPAQUE
+    }
 }

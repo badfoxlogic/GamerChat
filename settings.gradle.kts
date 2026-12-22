@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "OKGAMERCHAT"
+rootProject.name = "GamerChat"
 include(":app")

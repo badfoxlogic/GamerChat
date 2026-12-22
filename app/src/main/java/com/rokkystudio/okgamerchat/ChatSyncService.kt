@@ -54,6 +54,7 @@ class ChatSyncService : Service() {
         super.onCreate()
 
         ChatNotificationCenter.createChannels(this)
+        ChatNotificationCenter.clearLegacyPrivateMessageNotifications(this)
 
         val notification = ChatNotificationCenter.buildSyncNotification(this)
         if (Build.VERSION.SDK_INT >= 34) {
@@ -185,7 +186,7 @@ class ChatSyncService : Service() {
     }
 
     /**
-     * Сохраняет новые входящие сообщения и показывает уведомления для личных адресованных сообщений.
+     * Сохраняет новые входящие сообщения и уведомляет об адресованных сообщениях от не скрытых участников.
      */
     private fun processSnapshot(snapshot: ChatSnapshot) {
         if (appVisible || !ChatNotificationCenter.isSyncEnabled(this)) {
@@ -195,13 +196,15 @@ class ChatSyncService : Service() {
         val personalMessages = readState.processMessages(
             username = snapshot.username,
             authenticated = snapshot.authenticated,
-            messages = snapshot.messages,
+            messages = snapshot.messages.filterNot { message ->
+                snapshot.ignoredAuthors.any { it.equals(message.author, ignoreCase = true) }
+            },
             visibleConversationKey = null,
             appVisible = false
         )
 
-        personalMessages.forEach { message ->
-            ChatNotificationCenter.showPrivateMessage(this, message)
+        if (personalMessages.isNotEmpty()) {
+            ChatNotificationCenter.showPrivateMessages(this, personalMessages)
         }
     }
 

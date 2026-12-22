@@ -13,7 +13,9 @@ package com.rokkystudio.okgamerchat
  * @property imageUrls URL изображений-вложений сообщения, отличных от inline-смайлов.
  * @property audioUrls URL аудиофайлов, прикреплённых к сообщению.
  * @property isOwn Признак сообщения текущего пользователя.
- * @property replyTo Никнейм, вставленный штатной кнопкой ответа перед текстом сообщения.
+ * @property replyTo Первый никнейм, указанный в адресатах сообщения.
+ * @property recipients Все никнеймы, указанные в адресатах сообщения.
+ * @property reactions Реакции сообщения и сведения о проголосовавших пользователях.
  */
 data class ChatMessage(
     val id: String,
@@ -26,5 +28,32 @@ data class ChatMessage(
     val imageUrls: List<String>,
     val audioUrls: List<String>,
     val isOwn: Boolean,
-    val replyTo: String
+    val replyTo: String,
+    val recipients: List<String> = listOfNotNull(replyTo.takeIf { it.isNotBlank() }),
+    val reactions: List<ChatReaction> = emptyList()
+) {
+    /**
+     * Проверяет, входит ли никнейм в список адресатов сообщения.
+     *
+     * @param username Проверяемый никнейм.
+     * @return true, если сообщение адресовано указанному пользователю.
+     */
+    fun isAddressedTo(username: String): Boolean {
+        return username.isNotBlank() && recipients.any {
+            it.equals(username, ignoreCase = true)
+        }
+    }
+}
+
+/**
+ * Содержит реакцию сообщения и пользователей, которые её выбрали.
+ *
+ * @property emoji Символ реакции.
+ * @property count Количество голосов за реакцию.
+ * @property voters Никнеймы пользователей, выбравших реакцию.
+ */
+data class ChatReaction(
+    val emoji: String,
+    val count: Int,
+    val voters: List<String>
 )

@@ -66,11 +66,21 @@ class OkgamerBridge(
                             container.querySelectorAll('.message[data-id]')
                         ).reverse().map(function(node) {
                             var body = node.querySelector('.text');
+                            if (body) {
+                                body.querySelectorAll('a, button, [role="button"], [onclick]').forEach(function(control) {
+                                    var label = String(control.textContent || '').replace(/\s+/g, ' ').trim();
+                                    if (label === 'Показать полностью') {
+                                        control.setAttribute('data-okg-native-expanded-control', '1');
+                                        control.click();
+                                    }
+                                });
+                            }
                             var content = body ? body.cloneNode(true) : null;
                             var avatar = node.querySelector('.avatar');
                             var audioUrls = [];
                             var imageUrls = [];
                             var replyTo = '';
+                            var recipients = [];
 
                             if (body) {
                                 body.querySelectorAll('img:not(.action)').forEach(function(image) {
@@ -85,6 +95,9 @@ class OkgamerBridge(
                                 });
 
                                 if (content) {
+                                    content.querySelectorAll('[data-okg-native-expanded-control="1"]').forEach(function(control) {
+                                        control.remove();
+                                    });
                                     content.querySelectorAll('a.ichat-img').forEach(function(link) {
                                         link.remove();
                                     });
@@ -111,7 +124,47 @@ class OkgamerBridge(
                                     var separatorNode = firstNode.nextSibling;
                                     if (separatorNode && separatorNode.nodeType === 3 &&
                                         /^\s*,/.test(separatorNode.nodeValue)) {
-                                        replyTo = firstNode.innerText.trim();
+                                        firstNode.innerText.split(',').forEach(function(value) {
+                                            var nickname = value.trim();
+                                            if (nickname && recipients.indexOf(nickname) === -1) {
+                                                recipients.push(nickname);
+                                            }
+                                        });
+                                        replyTo = recipients.length ? recipients[0] : '';
+
+                                        var prefixNode = separatorNode;
+                                        while (prefixNode) {
+                                            var remainingText = prefixNode.nodeValue.replace(/^\s*,\s*/, '');
+                                            if (remainingText.trim()) {
+                                                break;
+                                            }
+
+                                            var nextNode = prefixNode.nextSibling;
+                                            while (nextNode && nextNode.nodeType === 3 &&
+                                                !nextNode.nodeValue.trim()) {
+                                                nextNode = nextNode.nextSibling;
+                                            }
+
+                                            if (!nextNode || nextNode.nodeType !== 1 ||
+                                                nextNode.tagName.toLowerCase() !== 'b') {
+                                                break;
+                                            }
+
+                                            var nextSeparator = nextNode.nextSibling;
+                                            if (!nextSeparator || nextSeparator.nodeType !== 3 ||
+                                                !/^\s*,/.test(nextSeparator.nodeValue)) {
+                                                break;
+                                            }
+
+                                            nextNode.innerText.split(',').forEach(function(value) {
+                                                var nickname = value.trim();
+                                                if (nickname && recipients.indexOf(nickname) === -1) {
+                                                    recipients.push(nickname);
+                                                }
+                                            });
+
+                                            prefixNode = nextSeparator;
+                                        }
                                     }
                                 }
 
@@ -146,7 +199,34 @@ class OkgamerBridge(
                                 }),
                                 isOwn: (node.getAttribute('data-author') || '').toLowerCase() ===
                                     (window.iChat_me || '').toLowerCase(),
-                                replyTo: replyTo
+                                replyTo: replyTo,
+                                recipients: recipients,
+                                reactions: Array.prototype.map.call(
+                                    node.querySelectorAll('.ichat-reactions .ichat-react'),
+                                    function(reaction) {
+                                        var emoji = Array.prototype.filter.call(
+                                            reaction.childNodes,
+                                            function(child) {
+                                                return child.nodeType === 3;
+                                            }
+                                        ).map(function(child) {
+                                            return child.nodeValue;
+                                        }).join('').trim();
+                                        var countNode = reaction.querySelector('i');
+                                        var voters = (reaction.getAttribute('title') || '')
+                                            .split(',')
+                                            .map(function(value) {
+                                                return value.trim();
+                                            })
+                                            .filter(Boolean);
+
+                                        return {
+                                            emoji: emoji,
+                                            count: parseInt(countNode ? countNode.innerText : '0', 10) || 0,
+                                            voters: voters
+                                        };
+                                    }
+                                )
                             };
                         });
 
@@ -443,17 +523,22 @@ class OkgamerBridge(
     }
 
     /**
-     * Подготавливает контекст цитирования, вызывает штатный ответ сайта и возвращает текст редактора.
+     * Заполняет редактор ответом автору или цитатой сообщения через штатный обработчик iChat.
+     *
+     * @param author Автор сообщения, на которое формируется ответ.
+     * @param quoteText Текст сообщения для цитирования; null формирует обычное упоминание автора.
+     * @param callback Текст редактора после подготовки ответа.
      */
-    fun replyTo(author: String, callback: (String) -> Unit) {
+    fun replyTo(author: String, quoteText: String?, callback: (String) -> Unit) {
+        val quoteAssignment = quoteText?.let {
+            "window.dle_txt = '[quote=' + ${JSONObject.quote(author)} + ']' + " +
+                "${JSONObject.quote(it)} + '[/quote]\\n';"
+        } ?: "window.dle_txt = '';"
+
         val script = """
             (function() {
                 if (typeof window.iChat_reply !== 'function') return '';
-                if (typeof window.iChat_copy_quote === 'function') {
-                    window.iChat_copy_quote(${JSONObject.quote(author)});
-                } else {
-                    window.dle_txt = '';
-                }
+                $quoteAssignment
                 window.iChat_reply(${JSONObject.quote(author)});
                 var input = document.getElementById('message');
                 return input ? input.value : '';
@@ -462,6 +547,138 @@ class OkgamerBridge(
 
         webView.evaluateJavascript(script) { result ->
             callback(parseJavaScriptString(result))
+        }
+    }
+
+    /**
+     * Добавляет сообщение в серверный список закладок через штатную функцию iChat.
+     *
+     * @param messageId Идентификатор сообщения на сайте.
+     * @param callback Признак доступности сообщения и обработчика закладок.
+     */
+    fun addBookmark(messageId: String, callback: (Boolean) -> Unit) {
+        val script = """
+            (function() {
+                if (typeof window.iChatMark !== 'function' || !/^\d+$/.test(${JSONObject.quote(messageId)})) {
+                    return false;
+                }
+
+                var message = Array.prototype.find.call(
+                    document.querySelectorAll('#iChat-messages .message[data-id]'),
+                    function(node) {
+                        return node.getAttribute('data-id') === ${JSONObject.quote(messageId)};
+                    }
+                );
+                var action = message ? message.querySelector('.ichat-mark') : null;
+                if (!action) action = document.createElement('span');
+
+                window.iChatMark(action, Number(${JSONObject.quote(messageId)}));
+                return true;
+            })()
+        """.trimIndent()
+
+        webView.evaluateJavascript(script) { result ->
+            callback(result == "true")
+        }
+    }
+
+    /**
+     * Скрывает сообщения автора через серверную функцию списка игнорирования iChat.
+     *
+     * @param author Никнейм автора скрываемых сообщений.
+     * @param callback Признак доступности обработчика скрытия автора.
+     */
+    fun hideAuthor(author: String, callback: (Boolean) -> Unit) {
+        val script = """
+            (function() {
+                if (typeof window.iChatIgnore !== 'function' ||
+                    typeof window.DLEconfirm !== 'function') {
+                    return false;
+                }
+
+                var originalConfirm = window.DLEconfirm;
+                window.DLEconfirm = function(message, title, onConfirm) {
+                    window.DLEconfirm = originalConfirm;
+                    if (typeof onConfirm === 'function') onConfirm();
+                };
+
+                try {
+                    window.iChatIgnore(${JSONObject.quote(author)});
+                } finally {
+                    window.DLEconfirm = originalConfirm;
+                }
+
+                return true;
+            })()
+        """.trimIndent()
+
+        webView.evaluateJavascript(script) { result ->
+            callback(result == "true")
+        }
+    }
+
+    /**
+     * Отправляет реакцию выбранного эмодзи на указанное сообщение через iChat.
+     *
+     * @param messageId Идентификатор сообщения на сайте.
+     * @param emoji Символ выбранной реакции.
+     * @param callback Признак доступности обработчика реакций.
+     */
+    fun reactToMessage(messageId: String, emoji: String, callback: (Boolean) -> Unit) {
+        val script = """
+            (function() {
+                if (typeof window.iChatReact !== 'function' ||
+                    !/^\d+$/.test(${JSONObject.quote(messageId)})) {
+                    return false;
+                }
+
+                window.iChatReact(
+                    Number(${JSONObject.quote(messageId)}),
+                    ${JSONObject.quote(emoji)}
+                );
+                return true;
+            })()
+        """.trimIndent()
+
+        webView.evaluateJavascript(script) { result ->
+            callback(result == "true")
+        }
+    }
+
+    /**
+     * Отправляет жалобу на сообщение через штатную функцию iChat.
+     *
+     * @param messageId Идентификатор сообщения на сайте.
+     * @param callback Признак доступности обработчика жалоб.
+     */
+    fun reportMessage(messageId: String, callback: (Boolean) -> Unit) {
+        val script = """
+            (function() {
+                if (typeof window.iChatReport !== 'function' ||
+                    !/^\d+$/.test(${JSONObject.quote(messageId)})) {
+                    return false;
+                }
+
+                var originalConfirm = window.DLEconfirm;
+                if (typeof originalConfirm !== 'function') return false;
+
+                window.DLEconfirm = function(message, title, onConfirm) {
+                    window.DLEconfirm = originalConfirm;
+                    if (typeof onConfirm === 'function') onConfirm();
+                };
+
+                try {
+                    window.iChatReport(Number(${JSONObject.quote(messageId)}));
+                } finally {
+                    window.DLEconfirm = originalConfirm;
+                }
+
+                return true;
+            })()
+        """.trimIndent()
+
+        webView.evaluateJavascript(script) { result ->
+            callback(result == "true")
         }
     }
 
@@ -480,6 +697,176 @@ class OkgamerBridge(
         """.trimIndent()
 
         webView.evaluateJavascript(script, null)
+    }
+
+    /**
+     * Загружает список смайликов через штатный диалог вставки iChat.
+     *
+     * @param callback Список кодов смайликов, адресов изображений и индексов штатных элементов.
+     */
+    fun loadSmileys(callback: (List<ChatSmiley>) -> Unit) {
+        val script = """
+            (function() {
+                var button = document.querySelector(
+                    '.iChat_bbeditor span[onclick*="iChat_ins_emo"]'
+                );
+
+                if (!document.getElementById('message') ||
+                    typeof window.iChat_ins_emo !== 'function' ||
+                    !button) {
+                    return false;
+                }
+
+                window.iChat_ins_emo(button);
+                return true;
+            })()
+        """.trimIndent()
+
+        webView.evaluateJavascript(script) { result ->
+            if (result != "true") {
+                callback(emptyList())
+                return@evaluateJavascript
+            }
+
+            readSmileys(0, callback)
+        }
+    }
+
+    /**
+     * Читает коды и изображения смайликов из штатного списка iChat.
+     *
+     * @param attempt Номер проверки наличия списка.
+     * @param callback Список смайликов, поддерживаемых обработчиком iChat_smiley.
+     */
+    private fun readSmileys(attempt: Int, callback: (List<ChatSmiley>) -> Unit) {
+        val script = """
+            (function() {
+                var root = document.getElementById('iChat_emos');
+                if (!root) return '';
+
+                var smileys = Array.prototype.slice.call(
+                    root.querySelectorAll('a[title]')
+                ).map(function(item) {
+                    var image = item.querySelector('img');
+
+                    return {
+                        code: item.getAttribute('title') || '',
+                        imageUrl: image ? (image.currentSrc || image.src) : ''
+                    };
+                }).filter(function(item) {
+                    return item.code && item.imageUrl;
+                });
+
+                var dialog = window.jQuery ? window.jQuery('#iChat_emo') : null;
+                if (dialog && dialog.length &&
+                    dialog.hasClass('ui-dialog-content')) {
+                    dialog.dialog('close');
+                }
+
+                return JSON.stringify(smileys);
+            })()
+        """.trimIndent()
+
+        webView.evaluateJavascript(script) { result ->
+            val jsonText = parseJavaScriptString(result)
+
+            if (jsonText.isBlank()) {
+                if (attempt < SMILEY_RESULT_MAX_ATTEMPTS) {
+                    webView.postDelayed(
+                        {
+                            readSmileys(attempt + 1, callback)
+                        },
+                        SMILEY_RESULT_POLL_INTERVAL_MS
+                    )
+                } else {
+                    callback(emptyList())
+                }
+
+                return@evaluateJavascript
+            }
+
+            val smileys = try {
+                val array = JSONArray(jsonText)
+                buildList(array.length()) {
+                    for (index in 0 until array.length()) {
+                        val item = array.optJSONObject(index) ?: continue
+                        val code = item.optString("code")
+                        val imageUrl = item.optString("imageUrl")
+
+                        if (code.isNotBlank() && imageUrl.isNotBlank()) {
+                            add(ChatSmiley(code, imageUrl))
+                        }
+                    }
+                }
+            } catch (exception: Exception) {
+                emptyList()
+            }
+
+            callback(smileys)
+        }
+    }
+
+    /**
+     * Вставляет смайлик в позицию курсора через штатный обработчик iChat_smiley.
+     *
+     * @param smileyCode Код выбранного смайлика из штатного списка iChat.
+     * @param text Текущий текст нативного редактора.
+     * @param selectionStart Начало выделения в нативном редакторе.
+     * @param selectionEnd Конец выделения в нативном редакторе.
+     * @param callback Результат вставки с новой позицией курсора.
+     */
+    fun insertSmiley(
+        smileyCode: String,
+        text: String,
+        selectionStart: Int,
+        selectionEnd: Int,
+        callback: (ComposerInsertion?) -> Unit
+    ) {
+        val script = """
+            (function() {
+                var input = document.getElementById('message');
+
+                if (!input || typeof window.iChat_smiley !== 'function') {
+                    return '';
+                }
+
+                input.value = ${JSONObject.quote(text)};
+                input.focus();
+                input.selectionStart = Math.max(
+                    0,
+                    Math.min(input.value.length, $selectionStart)
+                );
+                input.selectionEnd = Math.max(
+                    input.selectionStart,
+                    Math.min(input.value.length, $selectionEnd)
+                );
+
+                window.iChat_smiley(${JSONObject.quote(smileyCode)});
+                input.dispatchEvent(new Event('input', { bubbles: true }));
+
+                return JSON.stringify({
+                    text: input.value,
+                    selectionStart: input.selectionStart,
+                    selectionEnd: input.selectionEnd
+                });
+            })()
+        """.trimIndent()
+
+        webView.evaluateJavascript(script) { result ->
+            val jsonText = parseJavaScriptString(result)
+            val insertion = try {
+                val value = JSONObject(jsonText)
+                ComposerInsertion(
+                    text = value.optString("text"),
+                    selectionStart = value.optInt("selectionStart"),
+                    selectionEnd = value.optInt("selectionEnd")
+                )
+            } catch (exception: Exception) {
+                null
+            }
+
+            callback(insertion)
+        }
     }
 
     /**
@@ -537,7 +924,9 @@ class OkgamerBridge(
                 username = root.optString("username"),
                 authenticated = root.optBoolean("authenticated"),
                 composerText = root.optString("composer"),
-                activityText = root.optString("activity")
+                activityText = root.optString("activity"),
+                availableReactions = root.optStringList("reactionEmojis"),
+                ignoredAuthors = root.optStringList("ignoredAuthors")
             )
         } catch (exception: Exception) {
             null
@@ -545,7 +934,7 @@ class OkgamerBridge(
     }
 
     /**
-     * Разбирает коллекцию сообщений, полученную из снимка или страницы истории сайта.
+     * Разбирает сообщения сайта, включая адресатов, вложения и реакции с голосами участников.
      */
     private fun parseMessages(messagesJson: JSONArray): List<ChatMessage> {
         val messages = ArrayList<ChatMessage>(messagesJson.length())
@@ -565,12 +954,42 @@ class OkgamerBridge(
                     imageUrls = item.optStringList("images"),
                     audioUrls = item.optStringList("audio"),
                     isOwn = item.optBoolean("isOwn"),
-                    replyTo = item.optString("replyTo")
+                    replyTo = item.optString("replyTo"),
+                    recipients = item.optStringList("recipients").ifEmpty {
+                        listOfNotNull(item.optString("replyTo").takeIf { it.isNotBlank() })
+                    },
+                    reactions = parseReactions(item.optJSONArray("reactions") ?: JSONArray())
                 )
             )
         }
 
         return messages
+    }
+
+    /**
+     * Разбирает реакции сообщения и список пользователей, выбравших каждый эмодзи.
+     *
+     * @param reactionsJson JSON-массив реакций из DOM чата.
+     * @return Реакции с количеством голосов и никнеймами участников.
+     */
+    private fun parseReactions(reactionsJson: JSONArray): List<ChatReaction> {
+        return buildList(reactionsJson.length()) {
+            for (index in 0 until reactionsJson.length()) {
+                val item = reactionsJson.optJSONObject(index) ?: continue
+                val emoji = item.optString("emoji")
+                if (emoji.isBlank()) {
+                    continue
+                }
+
+                add(
+                    ChatReaction(
+                        emoji = emoji,
+                        count = item.optInt("count"),
+                        voters = item.optStringList("voters")
+                    )
+                )
+            }
+        }
     }
 
     /**
@@ -660,6 +1079,8 @@ class OkgamerBridge(
         const val SEND_RESULT_TIMEOUT_MS = 20000L
         const val HISTORY_RESULT_TIMEOUT_MS = 30000L
         const val SEND_RESULT_POLL_INTERVAL_MS = 250L
+        const val SMILEY_RESULT_MAX_ATTEMPTS = 40
+        const val SMILEY_RESULT_POLL_INTERVAL_MS = 150L
 
         const val CHAT_URL =
             "https://okgamer.ru/mortal-kombat-igry-onlayn/1774-ultimate-mortal-kombat-3.html#"
@@ -670,11 +1091,21 @@ class OkgamerBridge(
                     document.querySelectorAll('#iChat-messages .message')
                 ).reverse().map(function(node) {
                     var body = node.querySelector('.text');
+                    if (body) {
+                        body.querySelectorAll('a, button, [role="button"], [onclick]').forEach(function(control) {
+                            var label = String(control.textContent || '').replace(/\s+/g, ' ').trim();
+                            if (label === 'Показать полностью') {
+                                control.setAttribute('data-okg-native-expanded-control', '1');
+                                control.click();
+                            }
+                        });
+                    }
                     var content = body ? body.cloneNode(true) : null;
                     var avatar = node.querySelector('.avatar');
                     var audioUrls = [];
                     var imageUrls = [];
                     var replyTo = '';
+                    var recipients = [];
 
                     if (body) {
                         body.querySelectorAll('img:not(.action)').forEach(function(image) {
@@ -689,6 +1120,9 @@ class OkgamerBridge(
                         });
 
                         if (content) {
+                            content.querySelectorAll('[data-okg-native-expanded-control="1"]').forEach(function(control) {
+                                control.remove();
+                            });
                             content.querySelectorAll('a.ichat-img').forEach(function(link) {
                                 link.remove();
                             });
@@ -715,7 +1149,47 @@ class OkgamerBridge(
                             var separatorNode = firstNode.nextSibling;
                             if (separatorNode && separatorNode.nodeType === 3 &&
                                 /^\s*,/.test(separatorNode.nodeValue)) {
-                                replyTo = firstNode.innerText.trim();
+                                firstNode.innerText.split(',').forEach(function(value) {
+                                    var nickname = value.trim();
+                                    if (nickname && recipients.indexOf(nickname) === -1) {
+                                        recipients.push(nickname);
+                                    }
+                                });
+                                replyTo = recipients.length ? recipients[0] : '';
+
+                                var prefixNode = separatorNode;
+                                while (prefixNode) {
+                                    var remainingText = prefixNode.nodeValue.replace(/^\s*,\s*/, '');
+                                    if (remainingText.trim()) {
+                                        break;
+                                    }
+
+                                    var nextNode = prefixNode.nextSibling;
+                                    while (nextNode && nextNode.nodeType === 3 &&
+                                        !nextNode.nodeValue.trim()) {
+                                        nextNode = nextNode.nextSibling;
+                                    }
+
+                                    if (!nextNode || nextNode.nodeType !== 1 ||
+                                        nextNode.tagName.toLowerCase() !== 'b') {
+                                        break;
+                                    }
+
+                                    var nextSeparator = nextNode.nextSibling;
+                                    if (!nextSeparator || nextSeparator.nodeType !== 3 ||
+                                        !/^\s*,/.test(nextSeparator.nodeValue)) {
+                                        break;
+                                    }
+
+                                    nextNode.innerText.split(',').forEach(function(value) {
+                                        var nickname = value.trim();
+                                        if (nickname && recipients.indexOf(nickname) === -1) {
+                                            recipients.push(nickname);
+                                        }
+                                    });
+
+                                    prefixNode = nextSeparator;
+                                }
                             }
                         }
 
@@ -750,7 +1224,34 @@ class OkgamerBridge(
                         }),
                         isOwn: (node.getAttribute('data-author') || '').toLowerCase() ===
                             (window.iChat_me || '').toLowerCase(),
-                        replyTo: replyTo
+                        replyTo: replyTo,
+                                recipients: recipients,
+                                reactions: Array.prototype.map.call(
+                                    node.querySelectorAll('.ichat-reactions .ichat-react'),
+                                    function(reaction) {
+                                        var emoji = Array.prototype.filter.call(
+                                            reaction.childNodes,
+                                            function(child) {
+                                                return child.nodeType === 3;
+                                            }
+                                        ).map(function(child) {
+                                            return child.nodeValue;
+                                        }).join('').trim();
+                                        var countNode = reaction.querySelector('i');
+                                        var voters = (reaction.getAttribute('title') || '')
+                                            .split(',')
+                                            .map(function(value) {
+                                                return value.trim();
+                                            })
+                                            .filter(Boolean);
+
+                                        return {
+                                            emoji: emoji,
+                                            count: parseInt(countNode ? countNode.innerText : '0', 10) || 0,
+                                            voters: voters
+                                        };
+                                    }
+                                )
                     };
                 });
 
@@ -759,12 +1260,38 @@ class OkgamerBridge(
                     username: window.iChat_me || '',
                     authenticated: typeof window.iChat_hash === 'function' && !!window.iChat_hash(),
                     composer: (document.getElementById('message') || {}).value || '',
-                    activity: (document.querySelector('.ichat-activity') || {}).innerText || ''
+                    activity: (document.querySelector('.ichat-activity') || {}).innerText || '',
+                    reactionEmojis: window.iChat_emoji_list || [],
+                    ignoredAuthors: window.iChat_ignored || []
                 });
             })()
         """.trimIndent()
     }
 }
+
+/**
+ * Содержит код смайлика из штатного списка iChat и адрес его изображения.
+ *
+ * @property code Код, передаваемый обработчику iChat_smiley.
+ * @property imageUrl URL GIF-изображения смайлика.
+ */
+data class ChatSmiley(
+    val code: String,
+    val imageUrl: String
+)
+
+/**
+ * Содержит текст редактора и диапазон курсора после вставки смайлика.
+ *
+ * @property text Текст поля ввода после вставки.
+ * @property selectionStart Начало позиции курсора.
+ * @property selectionEnd Конец позиции курсора.
+ */
+data class ComposerInsertion(
+    val text: String,
+    val selectionStart: Int,
+    val selectionEnd: Int
+)
 
 /**
  * Содержит страницу истории сообщений, загруженную через endpoint OKgamer.
@@ -795,11 +1322,21 @@ data class MessageSendResult(
 
 /**
  * Содержит синхронизированное состояние нативного чата OKgamer.
+ *
+ * @property messages Сообщения текущей ленты с адресатами, вложениями и реакциями.
+ * @property username Никнейм авторизованного пользователя.
+ * @property authenticated Признак действующей авторизованной сессии сайта.
+ * @property composerText Текст серверного поля ввода.
+ * @property activityText Строка активности чата.
+ * @property availableReactions Эмодзи, доступные для добавления реакций.
+ * @property ignoredAuthors Никнеймы участников, скрытых в текущей сессии сайта.
  */
 data class ChatSnapshot(
     val messages: List<ChatMessage>,
     val username: String,
     val authenticated: Boolean,
     val composerText: String,
-    val activityText: String
+    val activityText: String,
+    val availableReactions: List<String> = emptyList(),
+    val ignoredAuthors: List<String> = emptyList()
 )
