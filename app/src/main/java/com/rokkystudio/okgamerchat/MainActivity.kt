@@ -2074,7 +2074,7 @@ class MainActivity : Activity(), SettingsFragment.Listener {
         val url = source.trim()
         val result = LevelListDrawable()
         val placeholder = ColorDrawable(Color.TRANSPARENT)
-        val placeholderSize = dp(SMILEY_PLACEHOLDER_SIZE_DP)
+        val placeholderSize = dp(SMILEY_DISPLAY_SIZE_DP)
 
         placeholder.setBounds(0, 0, placeholderSize, placeholderSize)
         result.addLevel(0, 0, placeholder)
@@ -2100,14 +2100,18 @@ class MainActivity : Activity(), SettingsFragment.Listener {
     }
 
     /**
-     * Вычисляет размеры смайлика с общим целочисленным коэффициентом увеличения.
+     * Вычисляет размеры смайлика в общей области 52 dp с сохранением исходных пропорций.
      *
      * @param drawable Исходное изображение смайлика.
-     * @return Ширина и высота изображения после масштабирования с сохранением пропорций.
+     * @return Ширина и высота изображения, вписанного в общий размер отображения.
      */
     private fun getSmileyDisplaySize(drawable: Drawable): Pair<Int, Int> {
-        val width = drawable.intrinsicWidth.coerceAtLeast(1) * SMILEY_IMAGE_SCALE_FACTOR
-        val height = drawable.intrinsicHeight.coerceAtLeast(1) * SMILEY_IMAGE_SCALE_FACTOR
+        val naturalWidth = drawable.intrinsicWidth.takeIf { it > 0 } ?: 1
+        val naturalHeight = drawable.intrinsicHeight.takeIf { it > 0 } ?: 1
+        val maximumSize = dp(SMILEY_DISPLAY_SIZE_DP).toFloat()
+        val scale = maximumSize / maxOf(naturalWidth, naturalHeight)
+        val width = (naturalWidth * scale).toInt().coerceAtLeast(1)
+        val height = (naturalHeight * scale).toInt().coerceAtLeast(1)
 
         return width to height
     }
@@ -5259,8 +5263,8 @@ class MainActivity : Activity(), SettingsFragment.Listener {
                     cell.addView(
                         preview,
                         LinearLayout.LayoutParams(
-                            dp(SMILEY_PLACEHOLDER_SIZE_DP),
-                            dp(SMILEY_PLACEHOLDER_SIZE_DP)
+                            dp(SMILEY_DISPLAY_SIZE_DP),
+                            dp(SMILEY_DISPLAY_SIZE_DP)
                         )
                     )
                     cell.addView(
@@ -5969,8 +5973,7 @@ class MainActivity : Activity(), SettingsFragment.Listener {
         const val MAX_IMAGE_PREVIEW_HEIGHT_DP = 280
         const val MIN_IMAGE_PREVIEW_SIZE_DP = 96
         const val MAX_INLINE_IMAGE_DOWNLOAD_BYTES = 2L * 1024L * 1024L
-        const val SMILEY_PLACEHOLDER_SIZE_DP = 52
-        const val SMILEY_IMAGE_SCALE_FACTOR = 9
+        const val SMILEY_DISPLAY_SIZE_DP = 52
         const val GIF_HEADER_SIZE = 6
         const val MEDIA_VIEWER_MAX_SCALE = 6f
         const val MAX_AUDIO_DOWNLOAD_BYTES = 8L * 1024L * 1024L
