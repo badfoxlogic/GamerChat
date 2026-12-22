@@ -19,13 +19,17 @@ import android.os.SystemClock
  *
  * @property movie Декодированная последовательность кадров GIF.
  * @property onInvalidate Действие для перерисовки владельца Drawable, включая TextView с inline-смайлом.
+ * @property pixelated Признак отрисовки кадров без фильтрации пикселей.
  */
 class AnimatedGifDrawable(
     private val movie: Movie,
-    private val onInvalidate: (() -> Unit)? = null
+    private val onInvalidate: (() -> Unit)? = null,
+    private val pixelated: Boolean = false
 ) : Drawable(), Animatable {
 
-    private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val paint = Paint(
+        if (pixelated) 0 else Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG
+    )
     private val frameHandler = Handler(Looper.getMainLooper())
     private var startedAt = 0L
     private var running = false

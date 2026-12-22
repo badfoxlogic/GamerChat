@@ -3,7 +3,10 @@ package com.rokkystudio.okgamerchat
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.Dialog
 import android.graphics.ImageDecoder
+import android.graphics.Matrix
+import android.graphics.RectF
 import android.graphics.drawable.AnimatedImageDrawable
 import android.graphics.drawable.Animatable
 import android.graphics.drawable.BitmapDrawable
@@ -15,6 +18,8 @@ import android.transition.AutoTransition
 import android.transition.TransitionManager
 import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
+import android.content.ClipData
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -26,14 +31,19 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.media.MediaPlayer
 import android.net.Uri
+import android.provider.MediaStore
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.text.SpannableString
 import android.text.Spanned
 import android.text.style.URLSpan
+import android.view.GestureDetector
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -141,6 +151,11 @@ class MainActivity : Activity(), SettingsFragment.Listener {
     private var pendingNotificationMessageId: String? = null
     private var updatingComposer = false
     private var pendingPickerKind = PICKER_NONE
+    private var mediaViewerOverlay: FrameLayout? = null
+    private var mediaViewerImage: ImageView? = null
+    private var mediaViewerUrl: String? = null
+    private var pendingImageExportUrl: String? = null
+    private var pendingImageExportShare = false
     private var replyAuthor = ""
     private var restoreScreenPending = false
     private var restoreSettingsOpen = false
@@ -1876,28 +1891,33 @@ class MainActivity : Activity(), SettingsFragment.Listener {
         return row
     }
 
-        /**
-     * Загружает статичное или анимированное изображение из кеша либо сайта.
+    /**
+     * Загружает изображение в фоновом потоке, используя медиакеш и cookies сессии OKgamer.
+     *
+     * @param url Адрес изображения или GIF.
+     * @param pixelated Признак отрисовки без фильтрации пикселей.
+     * @param onInvalidate Действие перерисовки при появлении нового кадра GIF.
+     * @param onLoaded Обработчик декодированного Drawable на главном потоке.
      */
-    private fun loadRemoteImage(url: String, target: ImageView) {
+    private fun loadMediaDrawable(
+        url: String,
+        pixelated: Boolean = false,
+        onInvalidate: (() -> Unit)? = null,
+        onLoaded: (Drawable?) -> Unit
+    ) {
         imageExecutor.execute {
             val cachedLease = mediaCache.acquire(url)
             val drawable = try {
                 if (cachedLease != null) {
-                    decodeMediaDrawable(cachedLease.file) {
-                        target.invalidate()
-                    }
+                    decodeMediaDrawable(cachedLease.file, onInvalidate, pixelated)
                 } else {
                     val content = downloadRemoteBytes(url, MAX_IMAGE_DOWNLOAD_BYTES)
                     if (content != null) {
                         val cachedFile = mediaCache.put(url, content)
                         if (cachedFile != null) {
-                            decodeMediaDrawable(cachedFile) {
-                                target.invalidate()
-                            }
+                            decodeMediaDrawable(cachedFile, onInvalidate, pixelated)
                         } else {
-                            val bitmap = BitmapFactory.decodeByteArray(content, 0, content.size)
-                            bitmap?.let { BitmapDrawable(resources, it) }
+                            decodeMediaBytes(content, pixelated, onInvalidate)
                         }
                     } else {
                         null
@@ -1909,42 +1929,104 @@ class MainActivity : Activity(), SettingsFragment.Listener {
                 cachedLease?.close()
             }
 
-            if (drawable != null) {
-                mainHandler.post {
-                    if (target.tag == url) {
-                        if (target.adjustViewBounds) {
-                            target.layoutParams?.let { imageLayoutParams ->
-                                val naturalWidth = drawable.intrinsicWidth.takeIf { it > 0 }
-                                    ?: dp(1)
-                                val naturalHeight = drawable.intrinsicHeight.takeIf { it > 0 }
-                                    ?: dp(1)
-                                val maximumWidth =
-                                    (resources.displayMetrics.widthPixels * 0.78f).toInt() - dp(24)
-                                val maximumHeight = dp(MAX_IMAGE_PREVIEW_HEIGHT_DP)
-                                val scale = minOf(
-                                    1f,
-                                    maximumWidth.toFloat() / naturalWidth,
-                                    maximumHeight.toFloat() / naturalHeight
-                                )
-
-                                imageLayoutParams.width =
-                                    (naturalWidth * scale).toInt().coerceAtLeast(1)
-                                imageLayoutParams.height =
-                                    (naturalHeight * scale).toInt().coerceAtLeast(1)
-                                target.layoutParams = imageLayoutParams
-                            }
-                        }
-
-                        target.setImageDrawable(drawable)
-                        startDrawableAnimation(drawable)
-                    }
-                }
+            mainHandler.post {
+                onLoaded(drawable)
             }
         }
     }
 
     /**
-     * Создаёт inline-изображение смайла с компактными границами и асинхронной загрузкой.
+     * Декодирует изображение из массива байтов с поддержкой GIF и пиксельной отрисовки.
+     *
+     * @param content Байты изображения.
+     * @param pixelated Признак отключения фильтрации при масштабировании.
+     * @param onInvalidate Действие перерисовки при появлении нового кадра.
+     * @return Декодированное изображение либо null при неподдерживаемом содержимом.
+     */
+    private fun decodeMediaBytes(
+        content: ByteArray,
+        pixelated: Boolean,
+        onInvalidate: (() -> Unit)?
+    ): Drawable? {
+        val isGif = content.size >= GIF_HEADER_SIZE &&
+            content.copyOfRange(0, GIF_HEADER_SIZE)
+                .toString(Charsets.US_ASCII)
+                .startsWith("GIF8")
+
+        if (isGif && mediaCache.areAnimationsEnabled()) {
+            val movie = android.graphics.Movie.decodeByteArray(content, 0, content.size)
+            if (movie != null) {
+                return AnimatedGifDrawable(movie, onInvalidate, pixelated)
+            }
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && mediaCache.areAnimationsEnabled()) {
+            try {
+                val drawable = ImageDecoder.decodeDrawable(
+                    ImageDecoder.createSource(java.nio.ByteBuffer.wrap(content))
+                )
+                if (drawable is AnimatedImageDrawable) {
+                    drawable.repeatCount = AnimatedImageDrawable.REPEAT_INFINITE
+                }
+                return drawable
+            } catch (exception: Exception) {
+            }
+        }
+
+        val bitmap = BitmapFactory.decodeByteArray(content, 0, content.size) ?: return null
+        return BitmapDrawable(resources, bitmap).apply {
+            setFilterBitmap(!pixelated)
+        }
+    }
+
+    /**
+     * Загружает статичное или анимированное изображение и подбирает размер миниатюры в ленте.
+     *
+     * @param url Адрес изображения или GIF.
+     * @param target ImageView миниатюры, аватара или другого изображения.
+     */
+    private fun loadRemoteImage(url: String, target: ImageView) {
+        loadMediaDrawable(url, onInvalidate = { target.invalidate() }) { drawable ->
+            if (drawable == null || target.tag != url) {
+                return@loadMediaDrawable
+            }
+
+            if (target.adjustViewBounds) {
+                target.layoutParams?.let { imageLayoutParams ->
+                    val naturalWidth = drawable.intrinsicWidth.takeIf { it > 0 } ?: dp(1)
+                    val naturalHeight = drawable.intrinsicHeight.takeIf { it > 0 } ?: dp(1)
+                    val maximumWidth =
+                        (resources.displayMetrics.widthPixels * 0.78f).toInt() - dp(24)
+                    val maximumHeight = dp(MAX_IMAGE_PREVIEW_HEIGHT_DP)
+                    val fitScale = minOf(
+                        maximumWidth.toFloat() / naturalWidth,
+                        maximumHeight.toFloat() / naturalHeight
+                    )
+                    val longestSide = maxOf(naturalWidth, naturalHeight).toFloat()
+                    val minimumScale = dp(MIN_IMAGE_PREVIEW_SIZE_DP) / longestSide
+                    val scale = if (longestSide < dp(MIN_IMAGE_PREVIEW_SIZE_DP)) {
+                        minOf(minimumScale, fitScale)
+                    } else {
+                        minOf(1f, fitScale)
+                    }
+
+                    imageLayoutParams.width = (naturalWidth * scale).toInt().coerceAtLeast(1)
+                    imageLayoutParams.height = (naturalHeight * scale).toInt().coerceAtLeast(1)
+                    target.layoutParams = imageLayoutParams
+                }
+            }
+
+            target.setImageDrawable(drawable)
+            startDrawableAnimation(drawable)
+        }
+    }
+
+    /**
+     * Создаёт inline-смайлик с увеличенным размером и отрисовкой без сглаживания.
+     *
+     * @param source URL GIF или изображения смайлика из HTML сообщения.
+     * @param target TextView, содержащий inline-смайлик.
+     * @return Drawable с размером 36 dp по длинной стороне до завершения загрузки.
      */
     private fun createInlineImageDrawable(source: String, target: TextView): Drawable {
         val url = source.trim()
@@ -1956,67 +2038,41 @@ class MainActivity : Activity(), SettingsFragment.Listener {
         result.addLevel(0, 0, placeholder)
         result.setBounds(0, 0, placeholderSize, placeholderSize)
 
-        imageExecutor.execute {
-            val cachedLease = mediaCache.acquire(url)
-            val drawable = try {
-                if (cachedLease != null) {
-                    decodeMediaDrawable(cachedLease.file) {
-                        target.invalidate()
-                    }
-                } else {
-                    val content = downloadRemoteBytes(url, MAX_INLINE_IMAGE_DOWNLOAD_BYTES)
-                    if (content != null) {
-                        val cachedFile = mediaCache.put(url, content)
-                        if (cachedFile != null) {
-                            decodeMediaDrawable(cachedFile) {
-                                target.invalidate()
-                            }
-                        } else {
-                            val bitmap = BitmapFactory.decodeByteArray(content, 0, content.size)
-                            bitmap?.let { BitmapDrawable(resources, it) }
-                        }
-                    } else {
-                        null
-                    }
-                }
-            } catch (exception: Exception) {
-                null
-            } finally {
-                cachedLease?.close()
+        loadMediaDrawable(url, pixelated = true, onInvalidate = { target.invalidate() }) { drawable ->
+            if (drawable == null) {
+                return@loadMediaDrawable
             }
 
-            if (drawable != null) {
-                mainHandler.post {
-                    val naturalWidth = drawable.intrinsicWidth.takeIf { it > 0 } ?: placeholderSize
-                    val naturalHeight = drawable.intrinsicHeight.takeIf { it > 0 } ?: placeholderSize
-                    val maximumSize = dp(MAX_INLINE_IMAGE_SIZE_DP).toFloat()
-                    val scale = minOf(
-                        1f,
-                        maximumSize / naturalWidth,
-                        maximumSize / naturalHeight
-                    )
-                    val width = (naturalWidth * scale).toInt().coerceAtLeast(dp(12))
-                    val height = (naturalHeight * scale).toInt().coerceAtLeast(dp(12))
+            val naturalWidth = drawable.intrinsicWidth.takeIf { it > 0 } ?: placeholderSize
+            val naturalHeight = drawable.intrinsicHeight.takeIf { it > 0 } ?: placeholderSize
+            val maximumSize = dp(MAX_INLINE_IMAGE_SIZE_DP).toFloat()
+            val scale = maximumSize / maxOf(naturalWidth, naturalHeight)
+            val width = (naturalWidth * scale).toInt().coerceAtLeast(1)
+            val height = (naturalHeight * scale).toInt().coerceAtLeast(1)
 
-                    drawable.setBounds(0, 0, width, height)
-                    result.addLevel(1, 1, drawable)
-                    result.level = 1
-                    result.setBounds(0, 0, width, height)
-                    startDrawableAnimation(drawable)
-                    target.invalidate()
-                }
-            }
+            drawable.setBounds(0, 0, width, height)
+            result.addLevel(1, 1, drawable)
+            result.level = 1
+            result.setBounds(0, 0, width, height)
+            startDrawableAnimation(drawable)
+            target.invalidate()
         }
 
         return result
     }
 
-        /**
-     * Декодирует GIF и другие изображения с учётом текущей настройки анимации.
+    /**
+     * Декодирует изображение из кеша с учётом настройки анимации и режима фильтрации пикселей.
+     *
+     * @param file Файл изображения в медиакеше.
+     * @param onInvalidate Действие перерисовки при появлении нового кадра.
+     * @param pixelated Признак отключения фильтрации при масштабировании.
+     * @return Drawable изображения или null, если декодирование невозможно.
      */
     private fun decodeMediaDrawable(
         file: java.io.File,
-        onInvalidate: (() -> Unit)? = null
+        onInvalidate: (() -> Unit)? = null,
+        pixelated: Boolean = false
     ): Drawable? {
         val animationsEnabled = mediaCache.areAnimationsEnabled()
         val isGif = file.inputStream().buffered().use { input ->
@@ -2041,7 +2097,7 @@ class MainActivity : Activity(), SettingsFragment.Listener {
             }
 
             if (movie != null) {
-                return AnimatedGifDrawable(movie, onInvalidate)
+                return AnimatedGifDrawable(movie, onInvalidate, pixelated)
             }
         }
 
@@ -2057,8 +2113,11 @@ class MainActivity : Activity(), SettingsFragment.Listener {
         }
 
         val bitmap = BitmapFactory.decodeFile(file.absolutePath) ?: return null
-        return BitmapDrawable(resources, bitmap)
+        return BitmapDrawable(resources, bitmap).apply {
+            setFilterBitmap(!pixelated)
+        }
     }
+
     /**
      * Запускает анимированное изображение, если воспроизведение анимации включено в настройках.
      */
@@ -2119,24 +2178,447 @@ class MainActivity : Activity(), SettingsFragment.Listener {
     }
 
     /**
-     * Открывает изображение в отдельном полноэкранном диалоге.
+     * Открывает изображение или GIF поверх чата, сохраняя состояние ленты и позицию прокрутки.
+     *
+     * @param url Адрес изображения или GIF для просмотра.
      */
     private fun showImagePreview(url: String) {
-        val image = ImageView(this).apply {
-            adjustViewBounds = true
-            scaleType = ImageView.ScaleType.FIT_CENTER
+        closeImagePreview()
+
+        val contentRoot = findViewById<ViewGroup>(android.R.id.content)
+        val viewer = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
-            tag = url
+            elevation = dp(32).toFloat()
         }
 
-        val dialog = AlertDialog.Builder(this)
-            .setView(image)
-            .setPositiveButton("Закрыть", null)
-            .create()
+        val image = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.MATRIX
+            setBackgroundColor(Color.BLACK)
+            setPadding(dp(8), dp(64), dp(8), dp(8))
+            contentDescription = "Просмотр изображения"
+        }
 
-        dialog.window?.setBackgroundDrawableResource(android.R.color.black)
-        loadRemoteImage(url, image)
-        dialog.show()
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            setBackgroundColor(Color.argb(220, 0, 0, 0))
+            elevation = dp(4).toFloat()
+        }
+
+        fun actionButton(
+            caption: String,
+            description: String,
+            action: () -> Unit
+        ): TextView {
+            return TextView(this).apply {
+                text = caption
+                textSize = 24f
+                gravity = Gravity.CENTER
+                setTextColor(Color.WHITE)
+                contentDescription = description
+                setPadding(dp(8), 0, dp(8), 0)
+                setOnClickListener { action() }
+            }
+        }
+
+        header.addView(
+            actionButton("×", "Закрыть просмотр") {
+                closeImagePreview()
+            },
+            LinearLayout.LayoutParams(dp(48), dp(48))
+        )
+
+        val headerTitle = TextView(this).apply {
+            text = "Изображение"
+            textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        header.addView(
+            headerTitle,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+        )
+
+        header.addView(
+            actionButton("↥", "Поделиться изображением") {
+                exportImageToGallery(url, share = true)
+            },
+            LinearLayout.LayoutParams(dp(48), dp(48))
+        )
+
+        header.addView(
+            actionButton("↓", "Сохранить изображение в галерею") {
+                exportImageToGallery(url, share = false)
+            },
+            LinearLayout.LayoutParams(dp(48), dp(48))
+        )
+
+        viewer.addView(
+            image,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+
+        viewer.addView(
+            header,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(56),
+                Gravity.TOP
+            )
+        )
+
+        contentRoot.addView(
+            viewer,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+
+        mediaViewerOverlay = viewer
+        mediaViewerImage = image
+        mediaViewerUrl = url
+        window.statusBarColor = Color.BLACK
+        window.navigationBarColor = Color.BLACK
+
+        val baseMatrix = Matrix()
+        val imageMatrix = Matrix()
+        var currentScale = 1f
+        var lastX = 0f
+        var lastY = 0f
+
+        fun clampImageMatrix() {
+            val drawable = image.drawable ?: return
+            val viewportWidth = (image.width - image.paddingLeft - image.paddingRight)
+                .coerceAtLeast(1)
+            val viewportHeight = (image.height - image.paddingTop - image.paddingBottom)
+                .coerceAtLeast(1)
+            val imageBounds = RectF(
+                0f,
+                0f,
+                drawable.intrinsicWidth.toFloat(),
+                drawable.intrinsicHeight.toFloat()
+            )
+            imageMatrix.mapRect(imageBounds)
+
+            val deltaX = when {
+                imageBounds.width() <= viewportWidth -> {
+                    viewportWidth / 2f - imageBounds.centerX()
+                }
+                imageBounds.left > 0f -> -imageBounds.left
+                imageBounds.right < viewportWidth -> viewportWidth - imageBounds.right
+                else -> 0f
+            }
+            val deltaY = when {
+                imageBounds.height() <= viewportHeight -> {
+                    viewportHeight / 2f - imageBounds.centerY()
+                }
+                imageBounds.top > 0f -> -imageBounds.top
+                imageBounds.bottom < viewportHeight -> viewportHeight - imageBounds.bottom
+                else -> 0f
+            }
+
+            imageMatrix.postTranslate(deltaX, deltaY)
+            image.imageMatrix = imageMatrix
+        }
+
+        fun resetImageMatrix() {
+            val drawable = image.drawable ?: return
+            val naturalWidth = drawable.intrinsicWidth.takeIf { it > 0 } ?: return
+            val naturalHeight = drawable.intrinsicHeight.takeIf { it > 0 } ?: return
+            val viewportWidth = (image.width - image.paddingLeft - image.paddingRight)
+                .coerceAtLeast(1)
+            val viewportHeight = (image.height - image.paddingTop - image.paddingBottom)
+                .coerceAtLeast(1)
+            val fitScale = minOf(
+                viewportWidth.toFloat() / naturalWidth,
+                viewportHeight.toFloat() / naturalHeight
+            )
+            val left = (viewportWidth - naturalWidth * fitScale) / 2f
+            val top = (viewportHeight - naturalHeight * fitScale) / 2f
+
+            baseMatrix.setScale(fitScale, fitScale)
+            baseMatrix.postTranslate(left, top)
+            imageMatrix.set(baseMatrix)
+            currentScale = 1f
+            image.imageMatrix = imageMatrix
+        }
+
+        val scaleDetector = ScaleGestureDetector(
+            this,
+            object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                override fun onScale(detector: ScaleGestureDetector): Boolean {
+                    val nextScale = (currentScale * detector.scaleFactor)
+                        .coerceIn(1f, MEDIA_VIEWER_MAX_SCALE)
+                    val factor = nextScale / currentScale
+                    val focusX = detector.focusX - image.paddingLeft
+                    val focusY = detector.focusY - image.paddingTop
+
+                    imageMatrix.postScale(factor, factor, focusX, focusY)
+                    currentScale = nextScale
+                    clampImageMatrix()
+                    return true
+                }
+            }
+        )
+
+        val gestureDetector = GestureDetector(
+            this,
+            object : GestureDetector.SimpleOnGestureListener() {
+                override fun onDoubleTap(event: MotionEvent): Boolean {
+                    if (currentScale > 1.1f) {
+                        imageMatrix.set(baseMatrix)
+                        currentScale = 1f
+                    } else {
+                        val focusX = event.x - image.paddingLeft
+                        val focusY = event.y - image.paddingTop
+                        currentScale = 2.5f
+                        imageMatrix.set(baseMatrix)
+                        imageMatrix.postScale(2.5f, 2.5f, focusX, focusY)
+                    }
+
+                    clampImageMatrix()
+                    return true
+                }
+            }
+        )
+
+        image.setOnTouchListener { _, event ->
+            scaleDetector.onTouchEvent(event)
+            gestureDetector.onTouchEvent(event)
+
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    lastX = event.x
+                    lastY = event.y
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (event.pointerCount == 1 &&
+                        !scaleDetector.isInProgress &&
+                        currentScale > 1f
+                    ) {
+                        imageMatrix.postTranslate(
+                            event.x - lastX,
+                            event.y - lastY
+                        )
+                        clampImageMatrix()
+                    }
+
+                    lastX = event.x
+                    lastY = event.y
+                }
+            }
+
+            true
+        }
+
+        image.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            if (image.drawable != null && currentScale == 1f) {
+                resetImageMatrix()
+            }
+        }
+
+        loadMediaDrawable(url, onInvalidate = { image.invalidate() }) { drawable ->
+            if (mediaViewerOverlay !== viewer || mediaViewerUrl != url) {
+                return@loadMediaDrawable
+            }
+
+            if (drawable == null) {
+                Toast.makeText(this, "Не удалось загрузить изображение", Toast.LENGTH_SHORT).show()
+                return@loadMediaDrawable
+            }
+
+            image.setImageDrawable(drawable)
+            startDrawableAnimation(drawable)
+            image.post {
+                if (mediaViewerOverlay === viewer) {
+                    resetImageMatrix()
+                }
+            }
+        }
+    }
+
+    /**
+     * Закрывает полноэкранный просмотр и возвращает исходное окно чата без перезагрузки ленты.
+     */
+    private fun closeImagePreview() {
+        val viewer = mediaViewerOverlay ?: return
+        val animation = mediaViewerImage?.drawable as? Animatable
+        animation?.stop()
+        if (animation != null) {
+            activeAnimatedDrawables.remove(animation)
+        }
+
+        (viewer.parent as? ViewGroup)?.removeView(viewer)
+        mediaViewerOverlay = null
+        mediaViewerImage = null
+        mediaViewerUrl = null
+        applyWindowAppearance()
+    }
+
+    /**
+     * Сохраняет изображение в галерею или передаёт его через системное меню отправки Android.
+     *
+     * @param url Адрес изображения или GIF.
+     * @param share Признак открытия системного меню отправки после сохранения.
+     */
+    private fun exportImageToGallery(url: String, share: Boolean) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
+            checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            pendingImageExportUrl = url
+            pendingImageExportShare = share
+            requestPermissions(
+                arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE),
+                IMAGE_EXPORT_PERMISSION_REQUEST_CODE
+            )
+            return
+        }
+
+        imageExecutor.execute {
+            val cachedLease = mediaCache.acquire(url)
+            val content = try {
+                cachedLease?.file?.readBytes() ?: downloadRemoteBytes(url, MAX_IMAGE_DOWNLOAD_BYTES)
+            } catch (exception: Exception) {
+                null
+            } finally {
+                cachedLease?.close()
+            }
+
+            if (content == null) {
+                mainHandler.post {
+                    Toast.makeText(this, "Не удалось получить файл изображения", Toast.LENGTH_SHORT)
+                        .show()
+                }
+                return@execute
+            }
+
+            val extension = Uri.parse(url).lastPathSegment
+                ?.substringAfterLast('.', "")
+                ?.lowercase(Locale.ROOT)
+                .orEmpty()
+            val detectedMimeType = when {
+                content.size >= 6 &&
+                    content.copyOfRange(0, 6).toString(Charsets.US_ASCII).startsWith("GIF8") ->
+                    "image/gif"
+                content.size >= 8 &&
+                    content.copyOfRange(0, 8).contentEquals(
+                        byteArrayOf(0x89.toByte(), 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)
+                    ) -> "image/png"
+                content.size >= 12 &&
+                    content.copyOfRange(0, 4).toString(Charsets.US_ASCII) == "RIFF" &&
+                    content.copyOfRange(8, 12).toString(Charsets.US_ASCII) == "WEBP" ->
+                    "image/webp"
+                content.size >= 2 &&
+                    content[0] == 0x42.toByte() &&
+                    content[1] == 0x4d.toByte() -> "image/bmp"
+                else -> "image/jpeg"
+            }
+            val mimeType = when (extension) {
+                "gif" -> "image/gif"
+                "png" -> "image/png"
+                "webp" -> "image/webp"
+                "bmp" -> "image/bmp"
+                "jpg", "jpeg" -> "image/jpeg"
+                else -> detectedMimeType
+            }
+            val outputExtension = when (mimeType) {
+                "image/gif" -> "gif"
+                "image/png" -> "png"
+                "image/webp" -> "webp"
+                "image/bmp" -> "bmp"
+                else -> "jpg"
+            }
+            val fileName = "GamerChat_${System.currentTimeMillis()}.$outputExtension"
+            var imageUri: Uri? = null
+
+            try {
+                val values = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+                    put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        put(
+                            MediaStore.MediaColumns.RELATIVE_PATH,
+                            "${Environment.DIRECTORY_PICTURES}/GamerChat"
+                        )
+                        put(MediaStore.MediaColumns.IS_PENDING, 1)
+                    } else {
+                        val directory = java.io.File(
+                            Environment.getExternalStoragePublicDirectory(
+                                Environment.DIRECTORY_PICTURES
+                            ),
+                            "GamerChat"
+                        )
+                        if (!directory.exists() && !directory.mkdirs()) {
+                            throw java.io.IOException("Не удалось создать папку галереи")
+                        }
+                        put(
+                            MediaStore.MediaColumns.DATA,
+                            java.io.File(directory, fileName).absolutePath
+                        )
+                    }
+                }
+
+                imageUri = contentResolver.insert(
+                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                    values
+                ) ?: throw java.io.IOException("Не удалось создать запись галереи")
+
+                contentResolver.openOutputStream(imageUri!!)?.use { output ->
+                    output.write(content)
+                } ?: throw java.io.IOException("Не удалось открыть файл галереи")
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    contentResolver.update(
+                        imageUri!!,
+                        ContentValues().apply {
+                            put(MediaStore.MediaColumns.IS_PENDING, 0)
+                        },
+                        null,
+                        null
+                    )
+                }
+            } catch (exception: Exception) {
+                imageUri?.let { contentResolver.delete(it, null, null) }
+                mainHandler.post {
+                    Toast.makeText(
+                        this,
+                        exception.message ?: "Не удалось сохранить изображение",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+                return@execute
+            }
+
+            mainHandler.post {
+                val savedUri = imageUri ?: return@post
+                if (share) {
+                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                        type = mimeType
+                        putExtra(Intent.EXTRA_STREAM, savedUri)
+                        clipData = ClipData.newUri(contentResolver, "Изображение GamerChat", savedUri)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+
+                    try {
+                        startActivity(Intent.createChooser(shareIntent, "Поделиться изображением"))
+                    } catch (exception: ActivityNotFoundException) {
+                        Toast.makeText(this, "Нет приложения для отправки изображения", Toast.LENGTH_SHORT)
+                            .show()
+                    }
+                } else {
+                    Toast.makeText(this, "Изображение сохранено в галерею", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
     }
 
     /**
@@ -4108,7 +4590,7 @@ class MainActivity : Activity(), SettingsFragment.Listener {
     }
 
     /**
-     * Обрабатывает результаты запросов разрешений Android для уведомлений и записи аудио.
+     * Обрабатывает разрешения Android для уведомлений, записи аудио и экспорта изображений.
      */
     @Deprecated("Используется для совместимости с запросом разрешений Android")
     override fun onRequestPermissionsResult(
@@ -4119,6 +4601,24 @@ class MainActivity : Activity(), SettingsFragment.Listener {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
 
         if (requestCode == NOTIFICATION_PERMISSION_REQUEST_CODE) {
+            return
+        }
+
+        if (requestCode == IMAGE_EXPORT_PERMISSION_REQUEST_CODE) {
+            val url = pendingImageExportUrl
+            val share = pendingImageExportShare
+            pendingImageExportUrl = null
+            pendingImageExportShare = false
+
+            if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED && url != null) {
+                exportImageToGallery(url, share)
+            } else {
+                Toast.makeText(
+                    this,
+                    "Для сохранения изображения нужно разрешение на доступ к галерее",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
             return
         }
 
@@ -4591,7 +5091,7 @@ class MainActivity : Activity(), SettingsFragment.Listener {
     }
 
     /**
-     * Загружает штатный список смайликов iChat и отображает его в нативном окне выбора.
+     * Загружает штатный список iChat и показывает адаптивное окно выбора смайликов в цветах темы.
      */
     private fun showSmileyPicker() {
         if (!isAuthenticated) {
@@ -4610,14 +5110,65 @@ class MainActivity : Activity(), SettingsFragment.Listener {
                     return@runOnUiThread
                 }
 
+                val dialog = Dialog(this)
+                val dialogWidth = (resources.displayMetrics.widthPixels * 0.94f).toInt()
+                val dialogHeight = (resources.displayMetrics.heightPixels * 2f / 3f).toInt()
+                val availableWidth = dialogWidth - dp(28)
+                val columnCount = (availableWidth / dp(80)).coerceIn(3, 5)
+                val cellWidth = (availableWidth / columnCount) - dp(6)
+
+                val content = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setBackgroundColor(COLOR_BACKGROUND)
+                }
+
+                val header = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(16), 0, dp(10), 0)
+                    setBackgroundColor(COLOR_HEADER)
+                }
+
+                val title = TextView(this).apply {
+                    text = "Смайлики"
+                    textSize = 18f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(Color.WHITE)
+                }
+
+                header.addView(
+                    title,
+                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
+                        gravity = Gravity.CENTER_VERTICAL
+                    }
+                )
+
+                val closeButton = TextView(this).apply {
+                    text = "×"
+                    textSize = 30f
+                    gravity = Gravity.CENTER
+                    setTextColor(Color.WHITE)
+                    background = roundedDrawable(COLOR_HEADER_LIGHT, 24)
+                    contentDescription = "Закрыть окно смайликов"
+                    setOnClickListener {
+                        dialog.dismiss()
+                    }
+                }
+
+                header.addView(
+                    closeButton,
+                    LinearLayout.LayoutParams(dp(42), dp(42))
+                )
+
                 val grid = android.widget.GridLayout(this).apply {
-                    columnCount = 5
-                    setPadding(dp(6), dp(6), dp(6), dp(6))
+                    this.columnCount = columnCount
+                    alignmentMode = android.widget.GridLayout.ALIGN_BOUNDS
+                    setPadding(dp(4), dp(6), dp(4), dp(6))
                 }
 
                 smileys.forEach { smiley ->
                     val preview = ImageView(this).apply {
-                        scaleType = ImageView.ScaleType.CENTER_INSIDE
+                        scaleType = ImageView.ScaleType.FIT_CENTER
                         contentDescription = smiley.code
                     }
 
@@ -4636,27 +5187,33 @@ class MainActivity : Activity(), SettingsFragment.Listener {
                         background = roundedDrawable(COLOR_BUTTON_LIGHT, 8)
                         setOnClickListener {
                             insertComposerSmiley(smiley)
+                            dialog.dismiss()
                         }
                     }
 
                     cell.addView(
                         preview,
-                        LinearLayout.LayoutParams(dp(42), dp(42))
+                        LinearLayout.LayoutParams(
+                            dp(SMILEY_PICKER_IMAGE_SIZE_DP),
+                            dp(SMILEY_PICKER_IMAGE_SIZE_DP)
+                        )
                     )
                     cell.addView(
                         label,
                         LinearLayout.LayoutParams(
                             ViewGroup.LayoutParams.MATCH_PARENT,
                             ViewGroup.LayoutParams.WRAP_CONTENT
-                        )
+                        ).apply {
+                            topMargin = dp(2)
+                        }
                     )
 
                     grid.addView(
                         cell,
                         android.widget.GridLayout.LayoutParams().apply {
-                            width = dp(58)
-                            height = dp(64)
-                            setMargins(dp(2), dp(2), dp(2), dp(2))
+                            width = cellWidth
+                            height = dp(90)
+                            setMargins(dp(3), dp(3), dp(3), dp(3))
                         }
                     )
 
@@ -4665,14 +5222,38 @@ class MainActivity : Activity(), SettingsFragment.Listener {
 
                 val scrollView = ScrollView(this).apply {
                     isFillViewport = true
-                    addView(grid)
+                    clipToPadding = false
+                    setBackgroundColor(COLOR_BACKGROUND)
+                    addView(
+                        grid,
+                        ViewGroup.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        )
+                    )
                 }
 
-                AlertDialog.Builder(this)
-                    .setTitle("Смайлики")
-                    .setView(scrollView)
-                    .setNegativeButton("Закрыть", null)
-                    .show()
+                content.addView(
+                    header,
+                    LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        dp(56)
+                    )
+                )
+                content.addView(
+                    scrollView,
+                    LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        0,
+                        1f
+                    )
+                )
+
+                dialog.setContentView(content)
+                dialog.setCanceledOnTouchOutside(true)
+                dialog.show()
+                dialog.window?.setBackgroundDrawable(ColorDrawable(COLOR_BACKGROUND))
+                dialog.window?.setLayout(dialogWidth, dialogHeight)
             }
         }
     }
@@ -4723,64 +5304,21 @@ class MainActivity : Activity(), SettingsFragment.Listener {
     }
 
     /**
-     * Загружает GIF смайлика из медиакэша или с сайта и отображает его в элементе списка.
+     * Загружает смайлик с пиксельной фильтрацией и отображает его в элементе выбора.
      *
-     * @param url Адрес GIF-изображения смайлика.
-     * @param target ImageView для предварительного просмотра.
+     * @param url Адрес GIF или изображения смайлика.
+     * @param target ImageView предварительного просмотра смайлика.
      */
     private fun loadSmileyPreview(url: String, target: ImageView) {
         target.tag = url
 
-        imageExecutor.execute {
-            val cachedLease = mediaCache.acquire(url)
-            val drawable = try {
-                if (cachedLease != null) {
-                    decodeMediaDrawable(cachedLease.file)
-                } else {
-                    val content = downloadRemoteBytes(url, MAX_INLINE_IMAGE_DOWNLOAD_BYTES)
-                    if (content != null) {
-                        val cachedFile = mediaCache.put(url, content)
-                        if (cachedFile != null) {
-                            decodeMediaDrawable(cachedFile)
-                        } else {
-                            val movie = if (mediaCache.areAnimationsEnabled()) {
-                                android.graphics.Movie.decodeByteArray(
-                                    content,
-                                    0,
-                                    content.size
-                                )
-                            } else {
-                                null
-                            }
-
-                            if (movie != null) {
-                                AnimatedGifDrawable(movie)
-                            } else {
-                                BitmapFactory.decodeByteArray(
-                                    content,
-                                    0,
-                                    content.size
-                                )?.let { BitmapDrawable(resources, it) }
-                            }
-                        }
-                    } else {
-                        null
-                    }
-                }
-            } catch (exception: Exception) {
-                null
-            } finally {
-                cachedLease?.close()
+        loadMediaDrawable(url, pixelated = true, onInvalidate = { target.invalidate() }) { drawable ->
+            if (drawable == null || target.tag != url) {
+                return@loadMediaDrawable
             }
 
-            if (drawable != null) {
-                mainHandler.post {
-                    if (target.tag == url) {
-                        target.setImageDrawable(drawable)
-                        startDrawableAnimation(drawable)
-                    }
-                }
-            }
+            target.setImageDrawable(drawable)
+            startDrawableAnimation(drawable)
         }
     }
 
@@ -5173,11 +5711,13 @@ class MainActivity : Activity(), SettingsFragment.Listener {
     }
 
     /**
-     * Возвращает из страницы входа к чату или закрывает приложение.
+     * Закрывает просмотр изображения или возвращает из открытой страницы к переписке.
      */
     @Deprecated("Используется для совместимости с системной кнопкой Назад")
     override fun onBackPressed() {
-        if (loginMode && webView.canGoBack()) {
+        if (mediaViewerOverlay != null) {
+            closeImagePreview()
+        } else if (loginMode && webView.canGoBack()) {
             webView.goBack()
         } else if (loginMode || isSettingsOpen) {
             showChatPage()
@@ -5336,6 +5876,7 @@ class MainActivity : Activity(), SettingsFragment.Listener {
         const val FILE_PICKER_REQUEST_CODE = 1401
         const val RECORD_AUDIO_PERMISSION_REQUEST_CODE = 1402
         const val NOTIFICATION_PERMISSION_REQUEST_CODE = 1403
+        const val IMAGE_EXPORT_PERMISSION_REQUEST_CODE = 1404
 
         const val PICKER_NONE = 0
         const val PICKER_IMAGE = 1
@@ -5361,10 +5902,13 @@ class MainActivity : Activity(), SettingsFragment.Listener {
         const val MAX_AUDIO_SIZE_BYTES = 6L * 1024L * 1024L
         const val MAX_IMAGE_DOWNLOAD_BYTES = 16L * 1024L * 1024L
         const val MAX_IMAGE_PREVIEW_HEIGHT_DP = 280
+        const val MIN_IMAGE_PREVIEW_SIZE_DP = 96
         const val MAX_INLINE_IMAGE_DOWNLOAD_BYTES = 2L * 1024L * 1024L
-        const val INLINE_EMOJI_SIZE_DP = 20
+        const val INLINE_EMOJI_SIZE_DP = 36
+        const val SMILEY_PICKER_IMAGE_SIZE_DP = 64
         const val GIF_HEADER_SIZE = 6
-        const val MAX_INLINE_IMAGE_SIZE_DP = 28
+        const val MAX_INLINE_IMAGE_SIZE_DP = 36
+        const val MEDIA_VIEWER_MAX_SCALE = 6f
         const val MAX_AUDIO_DOWNLOAD_BYTES = 8L * 1024L * 1024L
 
         const val CACHE_MEGABYTE_BYTES = 1024L * 1024L
