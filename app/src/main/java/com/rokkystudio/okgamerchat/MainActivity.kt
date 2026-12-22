@@ -120,6 +120,8 @@ class MainActivity : Activity(), SettingsFragment.Listener {
     private lateinit var replyText: TextView
     private lateinit var recordingPanel: LinearLayout
     private lateinit var recordingText: TextView
+    private lateinit var voiceWaveformView: AudioWaveformView
+    private lateinit var voicePreviewButton: TextView
     private lateinit var composerInput: EditText
     private lateinit var formattingRow: LinearLayout
     private lateinit var attachmentButton: ImageButton
@@ -165,6 +167,15 @@ class MainActivity : Activity(), SettingsFragment.Listener {
     private var restoreConversationPeer: String? = null
     private var restoreConversationKey = GENERAL_CONVERSATION_KEY
     private var voiceRecorder: VoiceRecorder? = null
+    private var voiceDraftFile: java.io.File? = null
+    private var voiceDraftAttachmentTag: String? = null
+    private var voiceDraftPlayer: MediaPlayer? = null
+    private var isVoiceDraftPreparing = false
+    private var voiceRecordingTimer: Runnable? = null
+    private var voiceRecordingStartedAtMs = 0L
+    private var voiceRecordingDurationMs = 0L
+    private var isVoiceFinalizing = false
+    private var sendVoiceAfterRecording = false
     private var mediaPlayer: MediaPlayer? = null
     private var activeAudioUrl = ""
     private var activeAudioButton: Button? = null
@@ -629,26 +640,70 @@ class MainActivity : Activity(), SettingsFragment.Listener {
         recordingPanel = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(10), dp(8), dp(10), dp(8))
+            setPadding(dp(10), dp(6), dp(8), dp(6))
             background = roundedDrawable(COLOR_RECORD_BACKGROUND, 8)
             visibility = View.GONE
         }
 
         recordingText = TextView(this).apply {
-            text = "Идёт запись голосового сообщения"
-            textSize = 13f
+            text = "Запись · 00:00"
+            textSize = 11f
             setTextColor(COLOR_RECORD_TEXT)
+            maxLines = 1
         }
 
-        val cancelRecording = smallActionButton("Отмена", COLOR_RECORD_TEXT) {
-            cancelVoiceRecording()
+        voiceWaveformView = AudioWaveformView(this, COLOR_ACCENT).apply {
+            contentDescription = "Звуковая волна голосового сообщения"
+        }
+
+        voicePreviewButton = TextView(this).apply {
+            text = "▶"
+            textSize = 18f
+            gravity = Gravity.CENTER
+            setTextColor(COLOR_ACCENT_DARK)
+            background = circleDrawable(COLOR_BUTTON_LIGHT)
+            contentDescription = "Прослушать голосовое сообщение"
+            visibility = View.GONE
+            setOnClickListener {
+                toggleVoiceDraftPlayback()
+            }
+        }
+
+        val cancelRecording = TextView(this).apply {
+            text = "×"
+            textSize = 22f
+            gravity = Gravity.CENTER
+            setTextColor(COLOR_MUTED)
+            contentDescription = "Удалить голосовое сообщение"
+            setOnClickListener {
+                cancelVoiceRecording()
+            }
         }
 
         recordingPanel.addView(
             recordingText,
-            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
         )
-        recordingPanel.addView(cancelRecording)
+        recordingPanel.addView(
+            voiceWaveformView,
+            LinearLayout.LayoutParams(0, dp(38), 1f).apply {
+                marginStart = dp(10)
+                marginEnd = dp(6)
+            }
+        )
+        recordingPanel.addView(
+            voicePreviewButton,
+            LinearLayout.LayoutParams(dp(36), dp(36)).apply {
+                marginEnd = dp(2)
+            }
+        )
+        recordingPanel.addView(
+            cancelRecording,
+            LinearLayout.LayoutParams(dp(36), dp(36))
+        )
 
         composerPanel.addView(
             recordingPanel,
@@ -3673,10 +3728,29 @@ class MainActivity : Activity(), SettingsFragment.Listener {
     }
 
     /**
-     * Отправляет сообщение через iChat и сохраняет черновик до подтверждения сервером.
+     * Отправляет текст или голосовой черновик через iChat.
+     *
+     * При активной записи завершает её, создаёт MP3 и отправляет после завершения кодирования.
+     * Остановленная запись остаётся в области ввода до отправки или удаления.
      */
     private fun sendCurrentMessage() {
+        if (voiceRecorder?.isRecording == true) {
+            sendVoiceAfterRecording = true
+            stopVoiceRecording()
+            return
+        }
+
+        if (isVoiceFinalizing) {
+            sendVoiceAfterRecording = true
+            return
+        }
+
         val text = composerInput.text.toString()
+
+        if (voiceDraftFile != null) {
+            sendVoiceDraft(text)
+            return
+        }
 
         if (text.isBlank() || isMessageSending ||
             sendCooldownUntilMs > SystemClock.elapsedRealtime()) {
@@ -3688,20 +3762,43 @@ class MainActivity : Activity(), SettingsFragment.Listener {
             return
         }
 
+        sendMessageToChat(
+            messageText = text,
+            composerTextAtSend = text,
+            clearVoiceDraftOnSuccess = false
+        )
+    }
+
+    /**
+     * Передаёт подготовленное сообщение редактору сайта и обрабатывает результат отправки.
+     *
+     * @param messageText Текст сообщения, включая тег голосового вложения при его наличии.
+     * @param composerTextAtSend Содержимое поля ввода на момент начала отправки.
+     * @param clearVoiceDraftOnSuccess Признак удаления локального голосового черновика после подтверждения.
+     */
+    private fun sendMessageToChat(
+        messageText: String,
+        composerTextAtSend: String,
+        clearVoiceDraftOnSuccess: Boolean
+    ) {
         isMessageSending = true
         composerInput.isEnabled = false
         updateSendButton()
 
         val messageTarget = replyAuthor.ifBlank { currentConversationPeer.orEmpty() }
-        bridge.sendMessage(text, messageTarget) { result ->
+        bridge.sendMessage(messageText, messageTarget) { result ->
             runOnUiThread {
                 isMessageSending = false
                 composerInput.isEnabled = true
 
                 when (result.status) {
                     "sent" -> {
-                        if (composerInput.text.toString() == text) {
+                        if (composerInput.text.toString() == composerTextAtSend) {
                             setComposerValue("")
+                        }
+
+                        if (clearVoiceDraftOnSuccess) {
+                            clearVoiceDraft()
                         }
 
                         clearReply()
@@ -3720,7 +3817,7 @@ class MainActivity : Activity(), SettingsFragment.Listener {
                         startSendCooldown(cooldown)
                         Toast.makeText(
                             this,
-                            result.message.ifBlank { "Сайт отклонил отправку. Текст сохранён." },
+                            result.message.ifBlank { "Сайт отклонил отправку. Черновик сохранён." },
                             Toast.LENGTH_LONG
                         ).show()
                     }
@@ -3733,7 +3830,7 @@ class MainActivity : Activity(), SettingsFragment.Listener {
                         Toast.makeText(
                             this,
                             result.message.ifBlank {
-                                "Отправка не подтверждена. Текст сохранён; проверьте ленту перед повтором."
+                                "Отправка не подтверждена. Черновик сохранён; проверьте ленту перед повтором."
                             },
                             Toast.LENGTH_LONG
                         ).show()
@@ -4522,11 +4619,15 @@ class MainActivity : Activity(), SettingsFragment.Listener {
     }
 
     /**
-     * Запрашивает разрешение микрофона или переключает состояние записи MP3.
+     * Запрашивает разрешение микрофона или переключает состояние записи голосового черновика.
      */
     private fun toggleVoiceRecording() {
         if (voiceRecorder?.isRecording == true) {
             stopVoiceRecording()
+            return
+        }
+
+        if (voiceDraftFile != null || isVoiceFinalizing || isMessageSending) {
             return
         }
 
@@ -4549,98 +4650,340 @@ class MainActivity : Activity(), SettingsFragment.Listener {
     }
 
     /**
-     * Запускает MP3-рекордер и показывает состояние записи.
+     * Запускает захват PCM, кодирование MP3 и обновление звуковой волны в области ввода.
      */
     private fun startVoiceRecording() {
         try {
-            voiceRecorder = VoiceRecorder(cacheDir) { file ->
-                runOnUiThread {
-                    onVoiceRecordingFinished(file)
+            voiceWaveformView.clear()
+            voicePreviewButton.visibility = View.GONE
+            voiceRecordingDurationMs = 0L
+            voiceRecordingStartedAtMs = SystemClock.elapsedRealtime()
+            isVoiceFinalizing = false
+            sendVoiceAfterRecording = false
+
+            voiceRecorder = VoiceRecorder(
+                outputDirectory = cacheDir,
+                onFinished = { file ->
+                    runOnUiThread {
+                        onVoiceRecordingFinished(file)
+                    }
+                },
+                onLevel = { level ->
+                    runOnUiThread {
+                        if (voiceRecorder?.isRecording == true &&
+                            recordingPanel.visibility == View.VISIBLE && voiceDraftFile == null
+                        ) {
+                            voiceWaveformView.addLevel(level)
+                        }
+                    }
                 }
-            }
+            )
 
             voiceRecorder?.start()
             recordingPanel.visibility = View.VISIBLE
-            recordingText.text = "Идёт запись. Нажмите микрофон для завершения."
+            recordingText.text = "Запись · 00:00"
             microphoneButton.setImageResource(R.drawable.ic_stop_24)
             microphoneButton.contentDescription = "Остановить запись"
-            sendButton.isEnabled = false
+            microphoneButton.isEnabled = true
             statusText.text = "Запись голосового сообщения"
+            startVoiceRecordingTimer()
+            updateSendButton()
         } catch (exception: Exception) {
             voiceRecorder = null
+            isVoiceFinalizing = false
+            recordingPanel.visibility = View.GONE
+            microphoneButton.setImageResource(R.drawable.ic_mic_24)
+            microphoneButton.contentDescription = "Записать голосовое сообщение"
+            microphoneButton.isEnabled = true
             Toast.makeText(
                 this,
                 exception.message ?: "Не удалось начать запись",
                 Toast.LENGTH_LONG
             ).show()
+            updateSendButton()
         }
     }
 
     /**
-     * Останавливает запись и передаёт готовый MP3-файл загрузчику сайта.
+     * Останавливает захват микрофона и сохраняет готовящуюся запись в области ввода.
      */
     private fun stopVoiceRecording() {
-        recordingText.text = "Кодирование MP3…"
-        microphoneButton.isEnabled = false
-        voiceRecorder?.stop()
-    }
-
-    /**
-     * Отменяет текущую запись без загрузки аудиофайла.
-     */
-    private fun cancelVoiceRecording() {
-        voiceRecorder?.cancel()
-        voiceRecorder = null
-        recordingPanel.visibility = View.GONE
-        microphoneButton.setImageResource(R.drawable.ic_mic_24)
-        microphoneButton.contentDescription = "Записать голосовое сообщение"
-        microphoneButton.isEnabled = true
-        updateSendButton()
-        statusText.text = "Запись отменена"
-    }
-
-    /**
-     * Обрабатывает готовый MP3-файл после завершения записи.
-     */
-    private fun onVoiceRecordingFinished(file: java.io.File?) {
-        voiceRecorder = null
-        recordingPanel.visibility = View.GONE
-        microphoneButton.setImageResource(R.drawable.ic_mic_24)
-        microphoneButton.contentDescription = "Записать голосовое сообщение"
-        microphoneButton.isEnabled = true
-        updateSendButton()
-
-        if (file == null) {
-            statusText.text = "Запись не сохранена"
-            Toast.makeText(this, "Не удалось создать MP3", Toast.LENGTH_SHORT).show()
+        if (voiceRecorder?.isRecording != true) {
             return
         }
 
-        uploadRecordedAudio(file)
+        voiceRecordingDurationMs = SystemClock.elapsedRealtime() - voiceRecordingStartedAtMs
+        voiceWaveformView.finish()
+        voiceRecordingTimer?.let(mainHandler::removeCallbacks)
+        voiceRecordingTimer = null
+        isVoiceFinalizing = true
+        recordingText.text = "Подготовка · ${formatVoiceDuration(voiceRecordingDurationMs)}"
+        microphoneButton.isEnabled = false
+        voiceRecorder?.stop()
+        updateSendButton()
     }
 
     /**
-     * Загружает MP3-запись и добавляет голосовое сообщение в редактор.
+     * Отменяет текущую запись или удаляет остановленный голосовой черновик.
      */
-    private fun uploadRecordedAudio(file: java.io.File) {
-        setAttachmentControlsEnabled(false)
-        statusText.text = "Загрузка голосового сообщения…"
+    private fun cancelVoiceRecording() {
+        if (isMessageSending) {
+            return
+        }
 
+        voiceRecordingTimer?.let(mainHandler::removeCallbacks)
+        voiceRecordingTimer = null
+        voiceRecorder?.cancel()
+        voiceRecorder = null
+        isVoiceFinalizing = false
+        sendVoiceAfterRecording = false
+        clearVoiceDraft()
+        statusText.text = "Голосовая запись удалена"
+        updateSendButton()
+    }
+
+    /**
+     * Сохраняет готовый MP3 в области ввода или отправляет его по ранее выбранному действию.
+     *
+     * @param file MP3-файл завершённой записи или null при ошибке кодирования.
+     */
+    private fun onVoiceRecordingFinished(file: java.io.File?) {
+        voiceRecorder = null
+        isVoiceFinalizing = false
+        microphoneButton.setImageResource(R.drawable.ic_mic_24)
+        microphoneButton.contentDescription = "Записать голосовое сообщение"
+        microphoneButton.isEnabled = true
+
+        if (file == null) {
+            sendVoiceAfterRecording = false
+            recordingPanel.visibility = View.GONE
+            microphoneButton.visibility = View.VISIBLE
+            statusText.text = "Запись не сохранена"
+            Toast.makeText(this, "Не удалось создать MP3", Toast.LENGTH_SHORT).show()
+            updateSendButton()
+            return
+        }
+
+        voiceDraftFile = file
+        recordingText.text = "Голосовое · ${formatVoiceDuration(voiceRecordingDurationMs)}"
+        voicePreviewButton.visibility = View.VISIBLE
+        microphoneButton.visibility = View.GONE
+        statusText.text = "Голосовое сообщение готово к отправке"
+        updateSendButton()
+
+        if (sendVoiceAfterRecording) {
+            sendVoiceAfterRecording = false
+            sendVoiceDraft(composerInput.text.toString())
+        }
+    }
+
+    /**
+     * Обновляет длительность текущей записи в панели голосового черновика.
+     */
+    private fun startVoiceRecordingTimer() {
+        val timer = object : Runnable {
+            override fun run() {
+                if (voiceRecorder?.isRecording != true) {
+                    return
+                }
+
+                voiceRecordingDurationMs =
+                    SystemClock.elapsedRealtime() - voiceRecordingStartedAtMs
+                recordingText.text = "Запись · ${formatVoiceDuration(voiceRecordingDurationMs)}"
+                mainHandler.postDelayed(this, VOICE_RECORDING_TIMER_TICK_MS)
+            }
+        }
+
+        voiceRecordingTimer = timer
+        mainHandler.post(timer)
+    }
+
+    /**
+     * Возвращает длительность голосовой записи в формате минут и секунд.
+     *
+     * @param durationMs Длительность в миллисекундах.
+     * @return Строка времени в формате mm:ss.
+     */
+    private fun formatVoiceDuration(durationMs: Long): String {
+        val totalSeconds = (durationMs / 1000L).coerceAtLeast(0L)
+        val minutes = totalSeconds / 60L
+        val seconds = totalSeconds % 60L
+
+        return String.format(Locale.ROOT, "%02d:%02d", minutes, seconds)
+    }
+
+    /**
+     * Переключает воспроизведение локального MP3-файла голосового черновика.
+     */
+    private fun toggleVoiceDraftPlayback() {
+        val file = voiceDraftFile ?: return
+        val currentPlayer = voiceDraftPlayer
+
+        if (currentPlayer != null) {
+            if (isVoiceDraftPreparing) {
+                return
+            }
+
+            try {
+                if (currentPlayer.isPlaying) {
+                    currentPlayer.pause()
+                    voicePreviewButton.text = "▶"
+                    voicePreviewButton.contentDescription = "Продолжить воспроизведение"
+                } else {
+                    currentPlayer.start()
+                    voicePreviewButton.text = "Ⅱ"
+                    voicePreviewButton.contentDescription = "Поставить воспроизведение на паузу"
+                }
+            } catch (exception: IllegalStateException) {
+                releaseVoiceDraftPlayer()
+            }
+
+            return
+        }
+
+        val player = MediaPlayer()
+        voiceDraftPlayer = player
+        isVoiceDraftPreparing = true
+
+        try {
+            player.setDataSource(file.absolutePath)
+            player.setOnPreparedListener {
+                isVoiceDraftPreparing = false
+
+                if (voiceDraftPlayer === player) {
+                    it.start()
+                    voicePreviewButton.text = "Ⅱ"
+                    voicePreviewButton.contentDescription = "Поставить воспроизведение на паузу"
+                }
+            }
+            player.setOnCompletionListener {
+                releaseVoiceDraftPlayer()
+            }
+            player.setOnErrorListener { _, _, _ ->
+                releaseVoiceDraftPlayer()
+                Toast.makeText(this, "Не удалось воспроизвести запись", Toast.LENGTH_SHORT).show()
+                true
+            }
+            voicePreviewButton.text = "…"
+            voicePreviewButton.contentDescription = "Подготовка воспроизведения"
+            player.prepareAsync()
+        } catch (exception: Exception) {
+            releaseVoiceDraftPlayer()
+            Toast.makeText(this, "Не удалось открыть запись", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    /**
+     * Останавливает локальное воспроизведение голосового черновика и освобождает MediaPlayer.
+     */
+    private fun releaseVoiceDraftPlayer() {
+        val player = voiceDraftPlayer
+        voiceDraftPlayer = null
+        isVoiceDraftPreparing = false
+
+        try {
+            player?.stop()
+        } catch (exception: IllegalStateException) {
+            // Player can still be preparing.
+        }
+
+        player?.release()
+        if (::voicePreviewButton.isInitialized) {
+            voicePreviewButton.text = "▶"
+            voicePreviewButton.contentDescription = "Прослушать голосовое сообщение"
+        }
+    }
+
+    /**
+     * Удаляет локальный голосовой черновик и возвращает редактор в режим ввода текста.
+     */
+    private fun clearVoiceDraft() {
+        releaseVoiceDraftPlayer()
+        voiceDraftFile?.delete()
+        voiceDraftFile = null
+        voiceDraftAttachmentTag = null
+        voiceWaveformView.clear()
+        voicePreviewButton.visibility = View.GONE
+        recordingPanel.visibility = View.GONE
+        microphoneButton.visibility = View.VISIBLE
+        microphoneButton.setImageResource(R.drawable.ic_mic_24)
+        microphoneButton.contentDescription = "Записать голосовое сообщение"
+        microphoneButton.isEnabled = true
+    }
+
+    /**
+     * Загружает голосовой черновик и отправляет его вместе с текстом редактора.
+     *
+     * @param text Текст, введённый рядом с голосовой записью.
+     */
+    private fun sendVoiceDraft(text: String) {
+        val file = voiceDraftFile ?: return
+
+        if (isMessageSending || isVoiceFinalizing ||
+            sendCooldownUntilMs > SystemClock.elapsedRealtime()) {
+            return
+        }
+
+        if (!isAuthenticated) {
+            showLoginPage()
+            return
+        }
+
+        isMessageSending = true
+        composerInput.isEnabled = false
+        releaseVoiceDraftPlayer()
+        updateSendButton()
+
+        val existingAttachment = voiceDraftAttachmentTag
+        if (existingAttachment != null) {
+            val messageText = listOf(text, existingAttachment)
+                .filter { it.isNotBlank() }
+                .joinToString("\n")
+
+            sendMessageToChat(
+                messageText = messageText,
+                composerTextAtSend = text,
+                clearVoiceDraftOnSuccess = true
+            )
+            return
+        }
+
+        if (!file.isFile) {
+            isMessageSending = false
+            composerInput.isEnabled = true
+            Toast.makeText(this, "Файл голосовой записи не найден", Toast.LENGTH_LONG).show()
+            updateSendButton()
+            return
+        }
+
+        statusText.text = "Загрузка голосового сообщения…"
         bridge.getUserHash { userHash ->
             ioExecutor.execute {
                 val result = uploader.uploadAudio(file, userHash)
-                file.delete()
 
                 runOnUiThread {
-                    setAttachmentControlsEnabled(true)
-
-                    if (!result.success) {
-                        showUploadError(result.error)
+                    if (voiceDraftFile !== file) {
                         return@runOnUiThread
                     }
 
-                    appendAttachment("[audio]" + result.file + "[/audio]")
-                    statusText.text = "Голосовое сообщение готово к отправке"
+                    if (!result.success) {
+                        isMessageSending = false
+                        composerInput.isEnabled = true
+                        showUploadError(result.error)
+                        updateSendButton()
+                        return@runOnUiThread
+                    }
+
+                    voiceDraftAttachmentTag = "[audio]${result.file}[/audio]"
+                    val messageText = listOf(text, voiceDraftAttachmentTag.orEmpty())
+                        .filter { it.isNotBlank() }
+                        .joinToString("\n")
+
+                    sendMessageToChat(
+                        messageText = messageText,
+                        composerTextAtSend = text,
+                        clearVoiceDraftOnSuccess = true
+                    )
                 }
             }
         }
@@ -5002,6 +5345,9 @@ class MainActivity : Activity(), SettingsFragment.Listener {
         replyText.setTextColor(COLOR_TEXT)
         recordingPanel.background = roundedDrawable(COLOR_RECORD_BACKGROUND, 8)
         recordingText.setTextColor(COLOR_RECORD_TEXT)
+        voiceWaveformView.setBarColor(COLOR_ACCENT)
+        voicePreviewButton.setTextColor(COLOR_ACCENT_DARK)
+        voicePreviewButton.background = circleDrawable(COLOR_BUTTON_LIGHT)
         sendCooldownText.setTextColor(COLOR_MUTED)
 
         for (index in 0 until formattingRow.childCount) {
@@ -5441,8 +5787,11 @@ class MainActivity : Activity(), SettingsFragment.Listener {
         val hasText = composerInput.text?.isNotBlank() == true
         val withinLimit = (composerInput.text?.length ?: 0) <= MAX_MESSAGE_LENGTH
         val coolingDown = sendCooldownUntilMs > SystemClock.elapsedRealtime()
-        val recording = ::recordingPanel.isInitialized && recordingPanel.visibility == View.VISIBLE
-        val canSend = hasText && withinLimit && !isMessageSending && !coolingDown && !recording
+        val hasVoice = voiceRecorder?.isRecording == true ||
+            isVoiceFinalizing ||
+            voiceDraftFile != null
+        val canSend = (hasText || hasVoice) && withinLimit &&
+            !isMessageSending && !coolingDown
 
         sendButton.isEnabled = canSend
         sendButton.alpha = if (canSend) 1f else 0.72f
@@ -5850,8 +6199,13 @@ class MainActivity : Activity(), SettingsFragment.Listener {
         stopImageAnimations()
         sendCooldownTask?.let(mainHandler::removeCallbacks)
         sendCooldownTask = null
+        voiceRecordingTimer?.let(mainHandler::removeCallbacks)
+        voiceRecordingTimer = null
         voiceRecorder?.cancel()
         voiceRecorder = null
+        releaseVoiceDraftPlayer()
+        voiceDraftFile?.delete()
+        voiceDraftFile = null
         releaseAudioPlayer()
 
         if (::webView.isInitialized) {
@@ -5981,6 +6335,7 @@ class MainActivity : Activity(), SettingsFragment.Listener {
         const val GENERAL_CONVERSATION_KEY = "general"
         const val SNAPSHOT_DELAY_MS = 650L
         const val SEND_REFRESH_DELAY_MS = 900L
+        const val VOICE_RECORDING_TIMER_TICK_MS = 200L
         const val SEND_COOLDOWN_TICK_MS = 1000L
         const val DEFAULT_SEND_COOLDOWN_SECONDS = 30L
         const val MAX_SEND_COOLDOWN_SECONDS = 86400L

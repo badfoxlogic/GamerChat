@@ -14,10 +14,12 @@ import java.util.concurrent.atomic.AtomicBoolean
  *
  * @param outputDirectory Каталог для временного MP3-файла.
  * @param onFinished Вызывается после завершения кодирования; при отмене записи callback не вызывается.
+ * @param onLevel Вызывается с нормализованной амплитудой каждого полученного аудиоблока.
  */
 class VoiceRecorder(
     private val outputDirectory: File,
-    private val onFinished: (File?) -> Unit
+    private val onFinished: (File?) -> Unit,
+    private val onLevel: (Float) -> Unit = {}
 ) {
 
     private var audioRecord: AudioRecord? = null
@@ -109,7 +111,9 @@ class VoiceRecorder(
     }
 
     /**
-     * Кодирует PCM в MP3 с буфером, рассчитанным на полный блок входных сэмплов, и закрывает ресурсы записи.
+     * Кодирует PCM в MP3, передаёт уровни амплитуды и закрывает ресурсы записи.
+     *
+     * Буфер кодирования рассчитан на полный блок входных сэмплов.
      */
     private fun encodeRecording(
         record: AudioRecord,
@@ -143,6 +147,19 @@ class VoiceRecorder(
                     }
 
                     if (readSamples > 0) {
+                        var sumSquares = 0.0
+
+                        for (index in 0 until readSamples) {
+                            val sample = pcmBuffer[index].toDouble()
+                            sumSquares += sample * sample
+                        }
+
+                        onLevel(
+                            (kotlin.math.sqrt(sumSquares / readSamples) / Short.MAX_VALUE)
+                                .toFloat()
+                                .coerceIn(0f, 1f)
+                        )
+
                         val samplesPerChannel = readSamples / CHANNELS
 
                         if (samplesPerChannel == 0) {
