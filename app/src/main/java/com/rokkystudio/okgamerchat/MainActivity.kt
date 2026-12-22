@@ -129,6 +129,8 @@ class MainActivity : Activity(), SettingsFragment.Listener {
 
     private var currentMessages: List<ChatMessage> = emptyList()
     private var allMessages: List<ChatMessage> = emptyList()
+    private var messageStateGeneration = 0L
+    private var isReactionRequestPending = false
     private var currentConversations: List<ChatConversation> = emptyList()
     private var currentConversationKey = GENERAL_CONVERSATION_KEY
     private var currentConversationPeer: String? = null
@@ -1013,7 +1015,21 @@ class MainActivity : Activity(), SettingsFragment.Listener {
     }
 
     /**
-     * Вызывает штатное обновление сайта и применяет снимок ленты после завершения запроса.
+     * Загружает снимок WebView, если с момента начала запроса не выполнялось изменение реакции.
+     *
+     * @param callback Обработчик снимка, актуального для текущего поколения состояния сообщений.
+     */
+    private fun loadCurrentSnapshot(callback: (ChatSnapshot?) -> Unit) {
+        val requestGeneration = messageStateGeneration
+        bridge.loadSnapshot { snapshot ->
+            if (requestGeneration == messageStateGeneration && !isReactionRequestPending) {
+                callback(snapshot)
+            }
+        }
+    }
+
+    /**
+     * Вызывает штатное обновление сайта и применяет снимок ленты после завершения запроса обновления.
      */
     private fun refreshChat() {
         if (!::bridge.isInitialized ||
@@ -1028,12 +1044,9 @@ class MainActivity : Activity(), SettingsFragment.Listener {
         ) {
             mainHandler.postDelayed({
                 if (!loginMode) {
-                    bridge.loadSnapshot { snapshot ->
-                        snapshot ?: return@loadSnapshot
-
-                        runOnUiThread {
-                            applySnapshot(snapshot)
-                        }
+                    loadCurrentSnapshot { snapshot ->
+                        snapshot ?: return@loadCurrentSnapshot
+                        applySnapshot(snapshot)
                     }
                 }
             }, SNAPSHOT_DELAY_MS)
@@ -1097,10 +1110,20 @@ class MainActivity : Activity(), SettingsFragment.Listener {
 
         historyLoadStarted = true
         isLoadingHistory = true
+        val requestGeneration = messageStateGeneration
 
         bridge.loadHistoryPage(1) { page ->
             runOnUiThread {
                 isLoadingHistory = false
+                if (requestGeneration != messageStateGeneration || isReactionRequestPending) {
+                    historyLoadStarted = false
+                    mainHandler.postDelayed(
+                        { loadInitialHistory() },
+                        REACTION_REFRESH_RETRY_MS
+                    )
+                    return@runOnUiThread
+                }
+
 
                 if (page == null) {
                     historyLoadStarted = false
@@ -1143,9 +1166,19 @@ class MainActivity : Activity(), SettingsFragment.Listener {
         statusText.text = "Загружаю историю сообщений…"
 
         val nextPage = historyPage + 1
+        val requestGeneration = messageStateGeneration
         bridge.loadHistoryPage(nextPage) { page ->
             runOnUiThread {
                 isLoadingHistory = false
+                if (requestGeneration != messageStateGeneration || isReactionRequestPending) {
+                    historyLoadButton.isEnabled = true
+                    mainHandler.postDelayed(
+                        { loadOlderHistory() },
+                        REACTION_REFRESH_RETRY_MS
+                    )
+                    return@runOnUiThread
+                }
+
 
                 if (page == null) {
                     statusText.text = "Не удалось загрузить историю"
@@ -1195,7 +1228,8 @@ class MainActivity : Activity(), SettingsFragment.Listener {
     }
 
     /**
-     * Объединяет сообщения по идентификатору сайта, исключает скрытых авторов и возвращает хронологическое окно.
+     * Объединяет сообщения по идентификатору сайта, исключает скрытых авторов и сохраняет известные реакции,
+     * если источник входящего сообщения не содержит данных о реакциях.
      */
     private fun mergeMessages(
         existing: List<ChatMessage>,
@@ -1214,7 +1248,15 @@ class MainActivity : Activity(), SettingsFragment.Listener {
             val key = message.id.ifBlank {
                 "legacy:$index:${message.author}:${message.time}"
             }
-            messagesById[key] = message
+            val existingMessage = messagesById[key]
+            messagesById[key] = if (!message.reactionsAvailable && existingMessage != null) {
+                message.copy(
+                    reactions = existingMessage.reactions,
+                    reactionsAvailable = existingMessage.reactionsAvailable
+                )
+            } else {
+                message
+            }
         }
 
         return messagesById.values
@@ -2731,7 +2773,7 @@ class MainActivity : Activity(), SettingsFragment.Listener {
     }
 
     /**
-     * Показывает над сообщением горизонтальную панель реакций и компактную карточку действий.
+     * Показывает единое стилизованное меню сообщения с реакциями и всеми доступными действиями.
      *
      * @param anchor Облачко сообщения, относительно которого размещается панель.
      * @param message Сообщение, для которого выбирается реакция или действие.
@@ -2863,6 +2905,9 @@ class MainActivity : Activity(), SettingsFragment.Listener {
         addAction("👥", "Ответить нескольким") {
             showMultipleRecipientReplyPicker(message)
         }
+        addAction("❝", "Ответить цитатой") {
+            replyToMessage(message.author, message.text)
+        }
         addAction("▣", "Копировать") {
             val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as
                 android.content.ClipboardManager
@@ -2877,8 +2922,63 @@ class MainActivity : Activity(), SettingsFragment.Listener {
         addAction("🔖", "В Избранное OKgamer") {
             addMessageBookmark(message)
         }
-        addAction("⋯", "Другие действия") {
-            showMessageActionsMenu(anchor, message)
+        addAction("🚫", "Заблокировать пользователя", destructive = true) {
+            AlertDialog.Builder(this)
+                .setTitle("Заблокировать пользователя?")
+                .setMessage("Сообщения пользователя ${message.author} будут скрываться штатным списком игнорирования OKgamer.")
+                .setNegativeButton("Отмена", null)
+                .setPositiveButton("Заблокировать") { _, _ ->
+                    if (!isAuthenticated) {
+                        showLoginPage()
+                    } else {
+                        bridge.hideAuthor(message.author) { available ->
+                            runOnUiThread {
+                                if (available) {
+                                    Toast.makeText(
+                                        this,
+                                        "Запрос на скрытие сообщений отправлен",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                    mainHandler.postDelayed(
+                                        { refreshChat() },
+                                        SNAPSHOT_DELAY_MS
+                                    )
+                                } else {
+                                    Toast.makeText(
+                                        this,
+                                        "Не удалось заблокировать пользователя",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            }
+                        }
+                    }
+                }
+                .show()
+        }
+        addAction("⚑", "Пожаловаться", destructive = true) {
+            AlertDialog.Builder(this)
+                .setTitle("Пожаловаться?")
+                .setMessage("Отправить жалобу на сообщение пользователя ${message.author}?")
+                .setNegativeButton("Отмена", null)
+                .setPositiveButton("Пожаловаться") { _, _ ->
+                    if (!isAuthenticated) {
+                        showLoginPage()
+                    } else {
+                        bridge.reportMessage(message.id) { available ->
+                            runOnUiThread {
+                                if (!available) {
+                                    Toast.makeText(
+                                        this,
+                                        "Не удалось отправить жалобу",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            }
+                        }
+                    }
+                }
+                .show()
         }
 
         content.addView(
@@ -2895,17 +2995,28 @@ class MainActivity : Activity(), SettingsFragment.Listener {
             resources.displayMetrics.widthPixels - dp(24),
             dp(270)
         ).coerceAtLeast(dp(220))
-        content.measure(
-            View.MeasureSpec.makeMeasureSpec(popupWidth, View.MeasureSpec.EXACTLY),
-            View.MeasureSpec.makeMeasureSpec(
-                resources.displayMetrics.heightPixels,
-                View.MeasureSpec.AT_MOST
+        val popupScroll = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+            addView(
+                content,
+                ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
             )
+        }
+        val maxPopupHeight = (
+            resources.displayMetrics.heightPixels - dp(32)
+        ).coerceAtLeast(dp(120))
+        popupScroll.measure(
+            View.MeasureSpec.makeMeasureSpec(popupWidth, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(maxPopupHeight, View.MeasureSpec.AT_MOST)
         )
 
-        popup.contentView = content
+        popup.contentView = popupScroll
         popup.width = popupWidth
-        popup.height = content.measuredHeight
+        popup.height = popupScroll.measuredHeight
         popup.isFocusable = true
         popup.isOutsideTouchable = true
         popup.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
@@ -2915,7 +3026,7 @@ class MainActivity : Activity(), SettingsFragment.Listener {
         anchor.getLocationInWindow(location)
         val screenWidth = resources.displayMetrics.widthPixels
         val screenHeight = resources.displayMetrics.heightPixels
-        val popupHeight = content.measuredHeight
+        val popupHeight = popupScroll.measuredHeight
         val popupX = (
             if (message.isOwn) location[0] + anchor.width - popupWidth
             else location[0]
@@ -2924,8 +3035,7 @@ class MainActivity : Activity(), SettingsFragment.Listener {
             location[1] - popupHeight - dp(8)
         } else {
             (location[1] + anchor.height + dp(8))
-                .coerceAtMost(screenHeight - popupHeight - dp(8))
-                .coerceAtLeast(dp(8))
+                .coerceIn(dp(8), (screenHeight - popupHeight - dp(8)).coerceAtLeast(dp(8)))
         }
 
         popup.showAtLocation(
@@ -2960,106 +3070,6 @@ class MainActivity : Activity(), SettingsFragment.Listener {
                 ).show()
             }
         }
-    }
-
-    /**
-     * Показывает стандартное меню дополнительных действий над выбранным сообщением.
-     *
-     * @param anchor Облачко, возле которого отображается меню.
-     * @param message Сообщение, для которого выполняется выбранная операция.
-     */
-    private fun showMessageActionsMenu(anchor: View, message: ChatMessage) {
-        val menu = PopupMenu(this, anchor)
-        menu.menu.add(0, MENU_MESSAGE_REPLY, 0, "Ответить автору")
-        menu.menu.add(0, MENU_MESSAGE_QUOTE, 1, "Ответить цитатой")
-        menu.menu.add(0, MENU_MESSAGE_COPY, 2, "Копировать текст")
-        menu.menu.add(0, MENU_MESSAGE_HIDE_AUTHOR, 3, "Заблокировать пользователя")
-        menu.menu.add(0, MENU_MESSAGE_REPORT, 4, "Пожаловаться")
-
-        menu.setOnMenuItemClickListener { item ->
-            when (item.itemId) {
-                MENU_MESSAGE_REPLY -> {
-                    replyToMessage(message.author, null)
-                    true
-                }
-                MENU_MESSAGE_QUOTE -> {
-                    replyToMessage(message.author, message.text)
-                    true
-                }
-                MENU_MESSAGE_COPY -> {
-                    val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as
-                        android.content.ClipboardManager
-                    clipboard.setPrimaryClip(
-                        android.content.ClipData.newPlainText("Сообщение", message.text)
-                    )
-                    Toast.makeText(this, "Текст скопирован", Toast.LENGTH_SHORT).show()
-                    true
-                }
-                MENU_MESSAGE_HIDE_AUTHOR -> {
-                    AlertDialog.Builder(this)
-                        .setTitle("Заблокировать пользователя?")
-                        .setMessage("Сообщения пользователя ${message.author} будут скрываться штатным списком игнорирования OKgamer.")
-                        .setNegativeButton("Отмена", null)
-                        .setPositiveButton("Заблокировать") { _, _ ->
-                            if (!isAuthenticated) {
-                                showLoginPage()
-                            } else {
-                                bridge.hideAuthor(message.author) { available ->
-                                    runOnUiThread {
-                                        if (available) {
-                                            Toast.makeText(
-                                                this,
-                                                "Запрос на скрытие сообщений отправлен",
-                                                Toast.LENGTH_SHORT
-                                            ).show()
-                                            mainHandler.postDelayed(
-                                                { refreshChat() },
-                                                SNAPSHOT_DELAY_MS
-                                            )
-                                        } else {
-                                            Toast.makeText(
-                                                this,
-                                                "Не удалось заблокировать пользователя",
-                                                Toast.LENGTH_SHORT
-                                            ).show()
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        .show()
-                    true
-                }
-                MENU_MESSAGE_REPORT -> {
-                    AlertDialog.Builder(this)
-                        .setTitle("Пожаловаться?")
-                        .setMessage("Отправить жалобу на сообщение пользователя ${message.author}?")
-                        .setNegativeButton("Отмена", null)
-                        .setPositiveButton("Пожаловаться") { _, _ ->
-                            if (!isAuthenticated) {
-                                showLoginPage()
-                            } else {
-                                bridge.reportMessage(message.id) { available ->
-                                    runOnUiThread {
-                                        if (!available) {
-                                            Toast.makeText(
-                                                this,
-                                                "Не удалось отправить жалобу",
-                                                Toast.LENGTH_SHORT
-                                            ).show()
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        .show()
-                    true
-                }
-                else -> false
-            }
-        }
-
-        menu.show()
     }
 
     /**
@@ -3263,14 +3273,17 @@ class MainActivity : Activity(), SettingsFragment.Listener {
 
 
     /**
-     * Переключает реакцию текущего пользователя и синхронизирует результат с ответом сервера.
+     * Переключает реакцию сообщения, временно отображает выбранное состояние и подтверждает его после обновления сайта.
      *
      * @param message Сообщение, реакция которого переключается.
-     * @param emoji Символ выбранной реакции.
+     * @param emoji Эмодзи переключаемой реакции.
      */
     private fun selectMessageReaction(message: ChatMessage, emoji: String) {
         if (!isAuthenticated || currentUsername.isBlank()) {
             showLoginPage()
+            return
+        }
+        if (isReactionRequestPending) {
             return
         }
 
@@ -3308,8 +3321,9 @@ class MainActivity : Activity(), SettingsFragment.Listener {
                 .filterNot { it.emoji == emoji } + updatedReaction
         }
 
+        messageStateGeneration += 1
+        isReactionRequestPending = true
         val updatedMessage = currentMessage.copy(reactions = updatedReactions)
-
         allMessages = allMessages.map {
             if (it.id == updatedMessage.id) updatedMessage else it
         }
@@ -3320,18 +3334,19 @@ class MainActivity : Activity(), SettingsFragment.Listener {
         updateChatList()
 
         bridge.reactToMessage(message.id, emoji) { result ->
-            if (result.status != "confirmed") {
-                runOnUiThread {
-                    if (result.status == "rejected" || result.status == "not_ready") {
-                        allMessages = allMessages.map {
-                            if (it.id == currentMessage.id) currentMessage else it
-                        }
+            runOnUiThread {
+                messageStateGeneration += 1
+                isReactionRequestPending = false
 
-                        if (isConversationOpen) {
-                            renderMessages(messagesForConversation(currentConversationKey))
-                        }
-                        updateChatList()
+                if (result.status != "confirmed") {
+                    allMessages = allMessages.map {
+                        if (it.id == currentMessage.id) currentMessage else it
                     }
+
+                    if (isConversationOpen) {
+                        renderMessages(messagesForConversation(currentConversationKey))
+                    }
+                    updateChatList()
 
                     val messageText = when (result.status) {
                         "rejected" -> {
@@ -3342,35 +3357,35 @@ class MainActivity : Activity(), SettingsFragment.Listener {
                             }
                         }
                         "network_error" -> "Нет ответа от сайта. Обновляю состояние реакции."
-                        "uncertain" -> "Сайт не подтвердил реакцию. Обновляю состояние чата."
+                        "uncertain" -> "Сайт не подтвердил обновление реакции. Обновляю состояние чата."
                         else -> result.message.ifBlank { "Не удалось отправить реакцию" }
                     }
 
                     Toast.makeText(this, messageText, Toast.LENGTH_SHORT).show()
                     refreshChat()
+                    return@runOnUiThread
                 }
-                return@reactToMessage
-            }
 
-            mainHandler.postDelayed(
-                {
-                    refreshReactionState(
-                        message.id,
-                        emoji,
-                        expectedSelected = !isSelected
-                    )
-                },
-                REACTION_REFRESH_DELAY_MS
-            )
+                mainHandler.postDelayed(
+                    {
+                        refreshReactionState(
+                            message.id,
+                            emoji,
+                            expectedSelected = !isSelected
+                        )
+                    },
+                    REACTION_REFRESH_DELAY_MS
+                )
+            }
         }
     }
 
     /**
-     * Сверяет состояние выбранной реакции с сообщением из обновлённой ленты сайта.
+     * Сверяет реакцию сообщения со снимком сайта и применяет только данные текущего поколения состояния.
      *
      * @param messageId Идентификатор сообщения, для которого переключается реакция.
      * @param emoji Символ переключаемой реакции.
-     * @param expectedSelected Ожидаемое состояние реакции для текущего пользователя.
+     * @param expectedSelected Ожидаемое состояние реакции текущего пользователя.
      * @param attempt Номер повторного чтения данных сайта.
      */
     private fun refreshReactionState(
@@ -3383,7 +3398,7 @@ class MainActivity : Activity(), SettingsFragment.Listener {
             return
         }
 
-        bridge.loadSnapshot { snapshot ->
+        loadCurrentSnapshot { snapshot ->
             if (snapshot == null) {
                 if (attempt < REACTION_REFRESH_ATTEMPTS) {
                     mainHandler.postDelayed(
@@ -3392,66 +3407,66 @@ class MainActivity : Activity(), SettingsFragment.Listener {
                         },
                         REACTION_REFRESH_RETRY_MS
                     )
+                } else {
+                    refreshReactionFromHistory(messageId, emoji, expectedSelected)
                 }
-                return@loadSnapshot
+                return@loadCurrentSnapshot
             }
 
-            runOnUiThread {
-                val serverMessage = snapshot.messages.firstOrNull {
-                    it.id == messageId
-                }
+            val serverMessage = snapshot.messages.firstOrNull {
+                it.id == messageId
+            }
 
-                if (serverMessage == null) {
-                    if (attempt < REACTION_REFRESH_ATTEMPTS) {
-                        mainHandler.postDelayed(
-                            {
-                                refreshReactionState(messageId, emoji, expectedSelected, attempt + 1)
-                            },
-                            REACTION_REFRESH_RETRY_MS
-                        )
-                    } else {
-                        refreshReactionFromHistory(messageId, emoji, expectedSelected)
-                    }
-                    return@runOnUiThread
-                }
-
-                val confirmedSelected = serverMessage.reactions
-                    .firstOrNull { it.emoji == emoji }
-                    ?.voters
-                    ?.any { it.equals(currentUsername, ignoreCase = true) } == true
-                val confirmed = confirmedSelected == expectedSelected
-
-                if (confirmed) {
-                    allMessages = mergeMessages(allMessages, snapshot.messages)
-                } else if (attempt < REACTION_REFRESH_ATTEMPTS) {
+            if (serverMessage == null) {
+                if (attempt < REACTION_REFRESH_ATTEMPTS) {
                     mainHandler.postDelayed(
                         {
-                            refreshReactionState(
-                                messageId,
-                                emoji,
-                                expectedSelected,
-                                attempt + 1
-                            )
+                            refreshReactionState(messageId, emoji, expectedSelected, attempt + 1)
                         },
                         REACTION_REFRESH_RETRY_MS
                     )
-                    return@runOnUiThread
+                } else {
+                    refreshReactionFromHistory(messageId, emoji, expectedSelected)
                 }
-
-                if (isConversationOpen) {
-                    renderMessages(messagesForConversation(currentConversationKey))
-                }
-                updateChatList()
+                return@loadCurrentSnapshot
             }
+
+            val confirmedSelected = serverMessage.reactions
+                .firstOrNull { it.emoji == emoji }
+                ?.voters
+                ?.any { it.equals(currentUsername, ignoreCase = true) } == true
+            val confirmed = confirmedSelected == expectedSelected
+
+            if (confirmed || attempt >= REACTION_REFRESH_ATTEMPTS) {
+                allMessages = mergeMessages(allMessages, snapshot.messages)
+            } else {
+                mainHandler.postDelayed(
+                    {
+                        refreshReactionState(
+                            messageId,
+                            emoji,
+                            expectedSelected,
+                            attempt + 1
+                        )
+                    },
+                    REACTION_REFRESH_RETRY_MS
+                )
+                return@loadCurrentSnapshot
+            }
+
+            if (isConversationOpen) {
+                renderMessages(messagesForConversation(currentConversationKey))
+            }
+            updateChatList()
         }
     }
 
     /**
-     * Проверяет выбранное состояние реакции на серверных страницах истории.
+     * Проверяет ожидаемое состояние реакции на серверных страницах истории, не применяя устаревший ответ.
      *
      * @param messageId Идентификатор сообщения, для которого переключается реакция.
      * @param emoji Символ переключаемой реакции.
-     * @param expectedSelected Ожидаемое состояние реакции для текущего пользователя.
+     * @param expectedSelected Ожидаемое состояние реакции текущего пользователя.
      * @param page Номер страницы истории, с которой продолжается проверка.
      */
     private fun refreshReactionFromHistory(
@@ -3462,43 +3477,62 @@ class MainActivity : Activity(), SettingsFragment.Listener {
     ) {
         val lastPage = historyPage.coerceIn(1, MAX_HISTORY_PAGES)
         if (page > lastPage || isFinishing) {
+            refreshChat()
             return
         }
 
+        val requestGeneration = messageStateGeneration
         bridge.loadHistoryPage(page) { history ->
-            if (history == null) {
-                if (page < lastPage) {
-                    refreshReactionFromHistory(messageId, emoji, expectedSelected, page + 1)
-                }
-                return@loadHistoryPage
-            }
-
-            val serverMessage = history.messages.firstOrNull {
-                it.id == messageId
-            }
-
-            if (serverMessage == null) {
-                if (page < lastPage) {
-                    refreshReactionFromHistory(messageId, emoji, expectedSelected, page + 1)
-                }
-                return@loadHistoryPage
-            }
-
             runOnUiThread {
+                if (requestGeneration != messageStateGeneration || isReactionRequestPending) {
+                    return@runOnUiThread
+                }
+
+                if (history == null) {
+                    if (page < lastPage) {
+                        refreshReactionFromHistory(messageId, emoji, expectedSelected, page + 1)
+                    } else {
+                        refreshChat()
+                    }
+                    return@runOnUiThread
+                }
+
+                val serverMessage = history.messages.firstOrNull {
+                    it.id == messageId
+                }
+
+                if (serverMessage == null) {
+                    if (page < lastPage) {
+                        refreshReactionFromHistory(messageId, emoji, expectedSelected, page + 1)
+                    } else {
+                        refreshChat()
+                    }
+                    return@runOnUiThread
+                }
+
+                if (!serverMessage.reactionsAvailable) {
+                    if (page < lastPage) {
+                        refreshReactionFromHistory(messageId, emoji, expectedSelected, page + 1)
+                    } else {
+                        refreshChat()
+                    }
+                    return@runOnUiThread
+                }
                 val confirmedSelected = serverMessage.reactions
                     .firstOrNull { it.emoji == emoji }
                     ?.voters
                     ?.any { it.equals(currentUsername, ignoreCase = true) } == true
-                val confirmed = confirmedSelected == expectedSelected
-
-                if (confirmed) {
+                if (confirmedSelected == expectedSelected) {
                     allMessages = mergeMessages(allMessages, history.messages)
+                    if (isConversationOpen) {
+                        renderMessages(messagesForConversation(currentConversationKey))
+                    }
+                    updateChatList()
+                } else if (page < lastPage) {
+                    refreshReactionFromHistory(messageId, emoji, expectedSelected, page + 1)
+                } else {
+                    refreshChat()
                 }
-
-                if (isConversationOpen) {
-                    renderMessages(messagesForConversation(currentConversationKey))
-                }
-                updateChatList()
             }
         }
     }
@@ -5904,12 +5938,6 @@ class MainActivity : Activity(), SettingsFragment.Listener {
 
         const val MENU_IMAGE = 1
         const val MENU_AUDIO = 2
-
-        const val MENU_MESSAGE_REPLY = 10
-        const val MENU_MESSAGE_QUOTE = 11
-        const val MENU_MESSAGE_COPY = 12
-        const val MENU_MESSAGE_HIDE_AUTHOR = 14
-        const val MENU_MESSAGE_REPORT = 15
 
         const val STATE_LOGIN_MODE = "login_mode"
         const val STATE_SETTINGS_OPEN = "settings_open"

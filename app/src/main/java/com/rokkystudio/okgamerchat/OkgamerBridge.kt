@@ -199,6 +199,7 @@ class OkgamerBridge(
                                     (window.iChat_me || '').toLowerCase(),
                                 replyTo: replyTo,
                                 recipients: recipients,
+                                reactionsAvailable: !!node.querySelector('.ichat-reactions'),
                                 reactions: Array.prototype.map.call(
                                     node.querySelectorAll('.ichat-reactions .ichat-react'),
                                     function(reaction) {
@@ -322,8 +323,8 @@ class OkgamerBridge(
                     window.jQuery.post = originalPost;
                     window.__okgNativeSendResult.status = 'pending';
 
-                    var request = originalPost.call(this, url, data, function(response) {
-                        var body = String(response || '').trim();
+                    var request = originalPost.call(this, url, data, function() {
+                        var body = String(arguments[0] || '').trim();
                         var errorMatch = body.match(/^\[\[ichat_err:([\s\S]*?)\]\]$/);
 
                         if (errorMatch) {
@@ -397,7 +398,7 @@ class OkgamerBridge(
                             };
 
                             if (typeof success === 'function') {
-                                success(response);
+                                success.apply(this, arguments);
                             }
                         } else {
                             window.__okgNativeSendResult = {
@@ -616,11 +617,11 @@ class OkgamerBridge(
     }
 
     /**
-     * Отправляет реакцию через штатный AJAX-обработчик iChat и ожидает ответ сервера.
+     * Отправляет реакцию штатным AJAX-обработчиком iChat и ожидает завершения последующего refresh.php.
      *
      * @param messageId Идентификатор сообщения на сайте.
      * @param emoji Символ выбранной реакции.
-     * @param callback Результат обработки реакции сервером.
+     * @param callback Результат серверного переключения и обновления DOM сайта.
      */
     fun reactToMessage(
         messageId: String,
@@ -633,7 +634,7 @@ class OkgamerBridge(
                 var messageId = ${JSONObject.quote(messageId)};
                 var requestId = ${JSONObject.quote(requestId)};
                 if (typeof window.iChatReact !== 'function' ||
-                    !/^\d+$/.test(messageId) ||
+                    !(/^[0-9]+$/).test(messageId) ||
                     !window.jQuery ||
                     typeof window.jQuery.post !== 'function') {
                     return false;
@@ -646,29 +647,87 @@ class OkgamerBridge(
                 };
 
                 var originalPost = window.jQuery.post;
+                window.__okgNativeReactionOriginalPost = originalPost;
                 window.jQuery.post = function(url, data, success) {
                     if (typeof url !== 'string' ||
                         url.indexOf('engine/modules/iChat/ajax/react.php') === -1) {
                         return originalPost.apply(this, arguments);
                     }
 
-                    window.jQuery.post = originalPost;
                     window.__okgNativeReactionResults[requestId].status = 'pending';
+                    window.jQuery.post = function(refreshUrl, refreshData, refreshSuccess) {
+                        var isRefreshNow = typeof refreshUrl === 'string' &&
+                            refreshUrl.indexOf('refresh.php') !== -1;
+                        if (!isRefreshNow) {
+                            return originalPost.apply(this, arguments);
+                        }
 
-                    var request = originalPost.call(this, url, data, function(response) {
-                        var body = String(response || '').trim();
+                        window.jQuery.post = originalPost;
+                        var args = Array.prototype.slice.call(arguments);
+                        var successIndex = typeof args[1] === 'function' ? 1 :
+                            typeof args[2] === 'function' ? 2 : -1;
+                        if (successIndex >= 0) {
+                            var originalRefreshSuccess = args[successIndex];
+                            args[successIndex] = function() {
+                                var refreshResult = originalRefreshSuccess.apply(this, arguments);
+                                window.__okgNativeReactionResults[requestId] = {
+                                    status: 'confirmed',
+                                    message: 'ok'
+                                };
+                                delete window.__okgNativeReactionOriginalPost;
+                                return refreshResult;
+                            };
+                        }
+
+                        var refreshRequest = originalPost.apply(this, args);
+                        if (successIndex < 0 && refreshRequest &&
+                            typeof refreshRequest.done === 'function') {
+                            refreshRequest.done(function() {
+                                window.__okgNativeReactionResults[requestId] = {
+                                    status: 'confirmed',
+                                    message: 'ok'
+                                };
+                                delete window.__okgNativeReactionOriginalPost;
+                            });
+                        }
+                        if (refreshRequest && typeof refreshRequest.fail === 'function') {
+                            refreshRequest.fail(function() {
+                                window.__okgNativeReactionResults[requestId] = {
+                                    status: 'network_error',
+                                    message: 'Не удалось обновить ленту после реакции.'
+                                };
+                                window.jQuery.post = originalPost;
+                                delete window.__okgNativeReactionOriginalPost;
+                            });
+                        }
+                        return refreshRequest;
+                    };
+
+                    var request = originalPost.call(this, url, data, function() {
+                        var body = String(arguments[0] || '').trim();
+                        if (body !== 'ok') {
+                            window.jQuery.post = originalPost;
+                            delete window.__okgNativeReactionOriginalPost;
+                            window.__okgNativeReactionResults[requestId] = {
+                                status: 'rejected',
+                                message: body
+                            };
+                            return;
+                        }
+
                         window.__okgNativeReactionResults[requestId] = {
-                            status: body === 'ok' ? 'confirmed' : 'rejected',
-                            message: body
+                            status: 'refresh_pending',
+                            message: 'ok'
                         };
-
-                        if (body === 'ok' && typeof success === 'function') {
-                            success(response);
+                        if (typeof success === 'function') {
+                            success.apply(this, arguments);
                         }
                     });
 
                     if (request && typeof request.fail === 'function') {
                         request.fail(function() {
+                            window.jQuery.post = originalPost;
+                            delete window.__okgNativeReactionOriginalPost;
                             window.__okgNativeReactionResults[requestId] = {
                                 status: 'network_error',
                                 message: 'Не удалось получить ответ сервера.'
@@ -686,6 +745,7 @@ class OkgamerBridge(
                     );
                 } catch (error) {
                     window.jQuery.post = originalPost;
+                    delete window.__okgNativeReactionOriginalPost;
                     window.__okgNativeReactionResults[requestId] = {
                         status: 'rejected',
                         message: String(error)
@@ -695,6 +755,7 @@ class OkgamerBridge(
 
                 if (window.__okgNativeReactionResults[requestId].status === 'starting') {
                     window.jQuery.post = originalPost;
+                    delete window.__okgNativeReactionOriginalPost;
                     window.__okgNativeReactionResults[requestId] = {
                         status: 'not_started',
                         message: 'Штатный обработчик не отправил запрос реакции.'
@@ -724,13 +785,12 @@ class OkgamerBridge(
             )
         }
     }
-
     /**
-     * Ожидает ответ AJAX-запроса реакции в контексте WebView.
+     * Ожидает завершения AJAX-обработчика реакции и обновления серверной ленты в контексте WebView.
      *
      * @param requestId Уникальный идентификатор AJAX-запроса реакции.
      * @param startedAt Время запуска запроса по монотонным часам устройства.
-     * @param callback Результат обработки реакции сервером.
+     * @param callback Результат подтверждения реакции и обновления DOM сайта.
      */
     private fun pollReactionResult(
         requestId: String,
@@ -743,7 +803,9 @@ class OkgamerBridge(
                 var requestId = ${JSONObject.quote(requestId)};
                 var result = results[requestId];
                 if (!result) return '';
-                if (result.status !== 'pending' && result.status !== 'starting') {
+                if (result.status !== 'pending' &&
+                    result.status !== 'starting' &&
+                    result.status !== 'refresh_pending') {
                     delete results[requestId];
                 }
                 return JSON.stringify(result);
@@ -755,7 +817,8 @@ class OkgamerBridge(
 
             if (result != null &&
                 result.status != "pending" &&
-                result.status != "starting"
+                result.status != "starting" &&
+                result.status != "refresh_pending"
             ) {
                 callback(result)
                 return@evaluateJavascript
@@ -763,13 +826,15 @@ class OkgamerBridge(
 
             if (SystemClock.elapsedRealtime() - startedAt >= REACTION_RESULT_TIMEOUT_MS) {
                 webView.evaluateJavascript(
-                    "if (window.__okgNativeReactionResults) delete window.__okgNativeReactionResults[${JSONObject.quote(requestId)}];",
+                    "if (window.__okgNativeReactionResults) delete window.__okgNativeReactionResults[${JSONObject.quote(requestId)}];" +
+                        "if (window.__okgNativeReactionOriginalPost && window.jQuery) window.jQuery.post = window.__okgNativeReactionOriginalPost;" +
+                        "delete window.__okgNativeReactionOriginalPost;",
                     null
                 )
                 callback(
                     MessageReactionResult(
                         status = "uncertain",
-                        message = "Сервер не подтвердил реакцию за отведённое время."
+                        message = "Сервер не подтвердил реакцию и обновление ленты за отведённое время."
                     )
                 )
                 return@evaluateJavascript
@@ -783,7 +848,6 @@ class OkgamerBridge(
             )
         }
     }
-
     /**
      * Разбирает результат AJAX-обработчика реакции.
      *
@@ -1120,7 +1184,8 @@ class OkgamerBridge(
                     recipients = item.optStringList("recipients").ifEmpty {
                         listOfNotNull(item.optString("replyTo").takeIf { it.isNotBlank() })
                     },
-                    reactions = parseReactions(item.optJSONArray("reactions") ?: JSONArray())
+                    reactions = parseReactions(item.optJSONArray("reactions") ?: JSONArray()),
+                    reactionsAvailable = item.optBoolean("reactionsAvailable", true)
                 )
             )
         }
@@ -1388,6 +1453,7 @@ class OkgamerBridge(
                             (window.iChat_me || '').toLowerCase(),
                         replyTo: replyTo,
                                 recipients: recipients,
+                                reactionsAvailable: true,
                                 reactions: Array.prototype.map.call(
                                     node.querySelectorAll('.ichat-reactions .ichat-react'),
                                     function(reaction) {
@@ -1485,7 +1551,7 @@ data class MessageSendResult(
 /**
  * Содержит результат серверной обработки реакции сообщения.
  *
- * @property status Состояние: confirmed, rejected, network_error, uncertain или not_ready.
+ * @property status Состояние: confirmed после обновления DOM, rejected, network_error, uncertain или not_ready.
  * @property message Текст ответа сервера или пояснение к ошибке.
  */
 data class MessageReactionResult(

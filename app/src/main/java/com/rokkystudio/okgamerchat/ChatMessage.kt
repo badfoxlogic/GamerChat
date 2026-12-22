@@ -16,6 +16,7 @@ package com.rokkystudio.okgamerchat
  * @property replyTo Первый никнейм, указанный в адресатах сообщения.
  * @property recipients Все никнеймы, указанные в адресатах сообщения.
  * @property reactions Реакции сообщения и сведения о проголосовавших пользователях.
+ * @property reactionsAvailable Признак наличия достоверных данных о реакциях в источнике сообщения.
  */
 data class ChatMessage(
     val id: String,
@@ -30,7 +31,8 @@ data class ChatMessage(
     val isOwn: Boolean,
     val replyTo: String,
     val recipients: List<String> = listOfNotNull(replyTo.takeIf { it.isNotBlank() }),
-    val reactions: List<ChatReaction> = emptyList()
+    val reactions: List<ChatReaction> = emptyList(),
+    val reactionsAvailable: Boolean = true
 ) {
     /**
      * Проверяет, входит ли никнейм в список адресатов сообщения.
