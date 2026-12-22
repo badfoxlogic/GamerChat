@@ -2026,7 +2026,7 @@ class MainActivity : Activity(), SettingsFragment.Listener {
      *
      * @param source URL GIF или изображения смайлика из HTML сообщения.
      * @param target TextView, содержащий inline-смайлик.
-     * @return Drawable с размером 36 dp по длинной стороне до завершения загрузки.
+     * @return Drawable с размером 56 dp по длинной стороне до завершения загрузки.
      */
     private fun createInlineImageDrawable(source: String, target: TextView): Drawable {
         val url = source.trim()
@@ -3263,7 +3263,7 @@ class MainActivity : Activity(), SettingsFragment.Listener {
 
 
     /**
-     * Переключает реакцию текущего пользователя и обновляет её отображение до ответа сервера.
+     * Переключает реакцию текущего пользователя и синхронизирует результат с ответом сервера.
      *
      * @param message Сообщение, реакция которого переключается.
      * @param emoji Символ выбранной реакции.
@@ -3319,14 +3319,34 @@ class MainActivity : Activity(), SettingsFragment.Listener {
         }
         updateChatList()
 
-        bridge.reactToMessage(message.id, emoji) { available ->
-            if (!available) {
+        bridge.reactToMessage(message.id, emoji) { result ->
+            if (result.status != "confirmed") {
                 runOnUiThread {
-                    Toast.makeText(
-                        this,
-                        "Не удалось отправить реакцию",
-                        Toast.LENGTH_SHORT
-                    ).show()
+                    if (result.status == "rejected" || result.status == "not_ready") {
+                        allMessages = allMessages.map {
+                            if (it.id == currentMessage.id) currentMessage else it
+                        }
+
+                        if (isConversationOpen) {
+                            renderMessages(messagesForConversation(currentConversationKey))
+                        }
+                        updateChatList()
+                    }
+
+                    val messageText = when (result.status) {
+                        "rejected" -> {
+                            if (result.message == "limit") {
+                                "Не больше трёх реакций на одно сообщение"
+                            } else {
+                                "Сайт отклонил реакцию."
+                            }
+                        }
+                        "network_error" -> "Нет ответа от сайта. Обновляю состояние реакции."
+                        "uncertain" -> "Сайт не подтвердил реакцию. Обновляю состояние чата."
+                        else -> result.message.ifBlank { "Не удалось отправить реакцию" }
+                    }
+
+                    Toast.makeText(this, messageText, Toast.LENGTH_SHORT).show()
                     refreshChat()
                 }
                 return@reactToMessage
@@ -5904,10 +5924,10 @@ class MainActivity : Activity(), SettingsFragment.Listener {
         const val MAX_IMAGE_PREVIEW_HEIGHT_DP = 280
         const val MIN_IMAGE_PREVIEW_SIZE_DP = 96
         const val MAX_INLINE_IMAGE_DOWNLOAD_BYTES = 2L * 1024L * 1024L
-        const val INLINE_EMOJI_SIZE_DP = 36
+        const val INLINE_EMOJI_SIZE_DP = 56
         const val SMILEY_PICKER_IMAGE_SIZE_DP = 64
         const val GIF_HEADER_SIZE = 6
-        const val MAX_INLINE_IMAGE_SIZE_DP = 36
+        const val MAX_INLINE_IMAGE_SIZE_DP = 56
         const val MEDIA_VIEWER_MAX_SCALE = 6f
         const val MAX_AUDIO_DOWNLOAD_BYTES = 8L * 1024L * 1024L
 

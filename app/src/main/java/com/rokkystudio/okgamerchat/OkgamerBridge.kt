@@ -618,30 +618,194 @@ class OkgamerBridge(
     }
 
     /**
-     * Отправляет реакцию выбранного эмодзи на указанное сообщение через iChat.
+     * Отправляет реакцию через штатный AJAX-обработчик iChat и ожидает ответ сервера.
      *
      * @param messageId Идентификатор сообщения на сайте.
      * @param emoji Символ выбранной реакции.
-     * @param callback Признак доступности обработчика реакций.
+     * @param callback Результат обработки реакции сервером.
      */
-    fun reactToMessage(messageId: String, emoji: String, callback: (Boolean) -> Unit) {
+    fun reactToMessage(
+        messageId: String,
+        emoji: String,
+        callback: (MessageReactionResult) -> Unit
+    ) {
+        val requestId = "reaction_${SystemClock.elapsedRealtimeNanos()}"
         val script = """
             (function() {
+                var messageId = ${JSONObject.quote(messageId)};
+                var requestId = ${JSONObject.quote(requestId)};
                 if (typeof window.iChatReact !== 'function' ||
-                    !/^\d+$/.test(${JSONObject.quote(messageId)})) {
+                    !/^\d+$/.test(messageId) ||
+                    !window.jQuery ||
+                    typeof window.jQuery.post !== 'function') {
                     return false;
                 }
 
-                window.iChatReact(
-                    Number(${JSONObject.quote(messageId)}),
-                    ${JSONObject.quote(emoji)}
-                );
+                window.__okgNativeReactionResults = window.__okgNativeReactionResults || {};
+                window.__okgNativeReactionResults[requestId] = {
+                    status: 'starting',
+                    message: ''
+                };
+
+                var originalPost = window.jQuery.post;
+                window.jQuery.post = function(url, data, success) {
+                    if (typeof url !== 'string' ||
+                        url.indexOf('engine/modules/iChat/ajax/react.php') === -1) {
+                        return originalPost.apply(this, arguments);
+                    }
+
+                    window.jQuery.post = originalPost;
+                    window.__okgNativeReactionResults[requestId].status = 'pending';
+
+                    var request = originalPost.call(this, url, data, function(response) {
+                        var body = String(response || '').trim();
+                        window.__okgNativeReactionResults[requestId] = {
+                            status: body === 'ok' ? 'confirmed' : 'rejected',
+                            message: body
+                        };
+
+                        if (body === 'ok' && typeof success === 'function') {
+                            success(response);
+                        }
+                    });
+
+                    if (request && typeof request.fail === 'function') {
+                        request.fail(function() {
+                            window.__okgNativeReactionResults[requestId] = {
+                                status: 'network_error',
+                                message: 'Не удалось получить ответ сервера.'
+                            };
+                        });
+                    }
+
+                    return request;
+                };
+
+                try {
+                    window.iChatReact(
+                        Number(messageId),
+                        ${JSONObject.quote(emoji)}
+                    );
+                } catch (error) {
+                    window.jQuery.post = originalPost;
+                    window.__okgNativeReactionResults[requestId] = {
+                        status: 'rejected',
+                        message: String(error)
+                    };
+                    return false;
+                }
+
+                if (window.__okgNativeReactionResults[requestId].status === 'starting') {
+                    window.jQuery.post = originalPost;
+                    window.__okgNativeReactionResults[requestId] = {
+                        status: 'not_started',
+                        message: 'Штатный обработчик не отправил запрос реакции.'
+                    };
+                    return false;
+                }
+
                 return true;
             })()
         """.trimIndent()
 
-        webView.evaluateJavascript(script) { result ->
-            callback(result == "true")
+        webView.evaluateJavascript(script) { started ->
+            if (started != "true") {
+                callback(
+                    MessageReactionResult(
+                        status = "not_ready",
+                        message = "Обработчик реакции сайта не запустил запрос."
+                    )
+                )
+                return@evaluateJavascript
+            }
+
+            pollReactionResult(
+                requestId = requestId,
+                startedAt = SystemClock.elapsedRealtime(),
+                callback = callback
+            )
+        }
+    }
+
+    /**
+     * Ожидает ответ AJAX-запроса реакции в контексте WebView.
+     *
+     * @param requestId Уникальный идентификатор AJAX-запроса реакции.
+     * @param startedAt Время запуска запроса по монотонным часам устройства.
+     * @param callback Результат обработки реакции сервером.
+     */
+    private fun pollReactionResult(
+        requestId: String,
+        startedAt: Long,
+        callback: (MessageReactionResult) -> Unit
+    ) {
+        val script = """
+            (function() {
+                var results = window.__okgNativeReactionResults || {};
+                var requestId = ${JSONObject.quote(requestId)};
+                var result = results[requestId];
+                if (!result) return '';
+                if (result.status !== 'pending' && result.status !== 'starting') {
+                    delete results[requestId];
+                }
+                return JSON.stringify(result);
+            })()
+        """.trimIndent()
+
+        webView.evaluateJavascript(script) { value ->
+            val result = parseReactionResult(value)
+
+            if (result != null &&
+                result.status != "pending" &&
+                result.status != "starting"
+            ) {
+                callback(result)
+                return@evaluateJavascript
+            }
+
+            if (SystemClock.elapsedRealtime() - startedAt >= REACTION_RESULT_TIMEOUT_MS) {
+                webView.evaluateJavascript(
+                    "if (window.__okgNativeReactionResults) delete window.__okgNativeReactionResults[${JSONObject.quote(requestId)}];",
+                    null
+                )
+                callback(
+                    MessageReactionResult(
+                        status = "uncertain",
+                        message = "Сервер не подтвердил реакцию за отведённое время."
+                    )
+                )
+                return@evaluateJavascript
+            }
+
+            webView.postDelayed(
+                {
+                    pollReactionResult(requestId, startedAt, callback)
+                },
+                REACTION_RESULT_POLL_INTERVAL_MS
+            )
+        }
+    }
+
+    /**
+     * Разбирает результат AJAX-обработчика реакции.
+     *
+     * @param value JSON-строка, возвращённая JavaScript-контекстом WebView.
+     * @return Статус ответа сервера или null при отсутствии корректного результата.
+     */
+    private fun parseReactionResult(value: String?): MessageReactionResult? {
+        val jsonText = parseJavaScriptString(value)
+        if (jsonText.isBlank()) {
+            return null
+        }
+
+        return try {
+            val result = JSONObject(jsonText)
+            MessageReactionResult(
+                status = result.optString("status"),
+                message = result.optString("message")
+            )
+        } catch (exception: Exception) {
+            null
         }
     }
 
@@ -1078,7 +1242,9 @@ class OkgamerBridge(
     private companion object {
         const val SEND_RESULT_TIMEOUT_MS = 20000L
         const val HISTORY_RESULT_TIMEOUT_MS = 30000L
+        const val REACTION_RESULT_TIMEOUT_MS = 20000L
         const val SEND_RESULT_POLL_INTERVAL_MS = 250L
+        const val REACTION_RESULT_POLL_INTERVAL_MS = 250L
         const val SMILEY_RESULT_MAX_ATTEMPTS = 40
         const val SMILEY_RESULT_POLL_INTERVAL_MS = 150L
 
@@ -1318,6 +1484,17 @@ data class MessageSendResult(
     val status: String,
     val message: String = "",
     val retryAfterSeconds: Long = 0L
+)
+
+/**
+ * Содержит результат серверной обработки реакции сообщения.
+ *
+ * @property status Состояние: confirmed, rejected, network_error, uncertain или not_ready.
+ * @property message Текст ответа сервера или пояснение к ошибке.
+ */
+data class MessageReactionResult(
+    val status: String,
+    val message: String = ""
 )
 
 /**
