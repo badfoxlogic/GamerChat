@@ -3,6 +3,7 @@ package com.rokkystudio.okgamerchat
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.util.Log
 import net.qiujuer.lame.Lame
 import java.io.File
 import java.io.FileOutputStream
@@ -108,7 +109,7 @@ class VoiceRecorder(
     }
 
     /**
-     * Кодирует аудиобуфер в MP3 и закрывает ресурсы записи.
+     * Кодирует PCM в MP3 с буфером, рассчитанным на полный блок входных сэмплов, и закрывает ресурсы записи.
      */
     private fun encodeRecording(
         record: AudioRecord,
@@ -120,6 +121,9 @@ class VoiceRecorder(
         try {
             FileOutputStream(outputFile).use { output ->
                 val pcmBuffer = ShortArray(PCM_BUFFER_SAMPLES)
+                val mp3BufferSize = PCM_BUFFER_SAMPLES / CHANNELS * 5 / 4 +
+                    MP3_BUFFER_PADDING_BYTES
+                val mp3Buffer = ByteArray(mp3BufferSize)
 
                 while (recording.get() && outputFile.length() < MAX_FILE_SIZE_BYTES) {
                     val readSamples = record.read(
@@ -140,14 +144,22 @@ class VoiceRecorder(
 
                     if (readSamples > 0) {
                         val samplesPerChannel = readSamples / CHANNELS
-                        val mp3Buffer = ByteArray(
-                            lame.getMp3bufferSize(samplesPerChannel)
-                        )
+
+                        if (samplesPerChannel == 0) {
+                            continue
+                        }
+
                         val encodedBytes = lame.encodeInterleaved(
                             pcmBuffer,
                             samplesPerChannel,
                             mp3Buffer
                         )
+
+                        if (encodedBytes < 0) {
+                            throw IllegalStateException(
+                                "Ошибка кодирования MP3: $encodedBytes"
+                            )
+                        }
 
                         if (encodedBytes > 0) {
                             output.write(mp3Buffer, 0, encodedBytes)
@@ -155,11 +167,16 @@ class VoiceRecorder(
                     }
                 }
 
-                val flushBuffer = ByteArray(lame.getMp3bufferSize())
-                val flushedBytes = lame.flush(flushBuffer)
+                val flushedBytes = lame.flush(mp3Buffer)
+
+                if (flushedBytes < 0) {
+                    throw IllegalStateException(
+                        "Ошибка завершения кодирования MP3: $flushedBytes"
+                    )
+                }
 
                 if (flushedBytes > 0) {
-                    output.write(flushBuffer, 0, flushedBytes)
+                    output.write(mp3Buffer, 0, flushedBytes)
                 }
 
                 output.flush()
@@ -169,6 +186,7 @@ class VoiceRecorder(
                 result = outputFile
             }
         } catch (exception: Exception) {
+            Log.e(TAG, "Ошибка кодирования голосовой записи", exception)
             result = null
         } finally {
             recording.set(false)
@@ -210,6 +228,8 @@ class VoiceRecorder(
     }
 
     private companion object {
+        const val TAG = "VoiceRecorder"
+        const val MP3_BUFFER_PADDING_BYTES = 7200
         const val SAMPLE_RATE = 44100
         const val OUTPUT_SAMPLE_RATE = 22050
         const val CHANNELS = 2
