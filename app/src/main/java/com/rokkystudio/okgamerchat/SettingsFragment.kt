@@ -1022,7 +1022,8 @@ class SettingsFragment : Fragment() {
                 ChatAppearance.wallpaperDrawable(
                     context,
                     option.id,
-                    maxDimension = 480
+                    maxDimension = 480,
+                    applyAdjustments = false
                 )
             }
             foreground = roundedDrawable(context, Color.TRANSPARENT, borderColor)
@@ -1040,12 +1041,13 @@ class SettingsFragment : Fragment() {
 
         if (isImage) {
             val image = ImageView(context).apply {
-                scaleType = ImageView.ScaleType.FIT_XY
+                scaleType = ImageView.ScaleType.CENTER_CROP
                 setImageDrawable(
                     ChatAppearance.wallpaperDrawable(
                         context,
                         option.id,
-                        maxDimension = 480
+                        maxDimension = 480,
+                        applyAdjustments = false
                     )
                 )
             }

@@ -5171,7 +5171,7 @@ class MainActivity : Activity(), SettingsFragment.Listener {
     }
 
     /**
-     * Загружает штатный список iChat и показывает адаптивное окно выбора смайликов в цветах темы.
+     * Показывает штатные смайлики iChat в компактном окне со свободным переносом карточек.
      */
     private fun showSmileyPicker() {
         if (!isAuthenticated) {
@@ -5192,7 +5192,7 @@ class MainActivity : Activity(), SettingsFragment.Listener {
 
                 val dialog = Dialog(this)
                 val dialogWidth = (resources.displayMetrics.widthPixels * 0.94f).toInt()
-                val dialogHeight = (resources.displayMetrics.heightPixels * 2f / 3f).toInt()
+                val dialogHeight = (resources.displayMetrics.heightPixels * 0.72f).toInt()
 
                 val content = LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL
@@ -5202,30 +5202,42 @@ class MainActivity : Activity(), SettingsFragment.Listener {
                 val header = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
-                    setPadding(dp(16), 0, dp(10), 0)
+                    setPadding(dp(16), dp(8), dp(12), dp(8))
                     setBackgroundColor(COLOR_HEADER)
                 }
 
+                val titleColumn = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+
                 val title = TextView(this).apply {
-                    text = "Смайлики"
-                    textSize = 18f
+                    text = "Выберите смайлик"
+                    textSize = 17f
                     typeface = Typeface.DEFAULT_BOLD
                     setTextColor(Color.WHITE)
                 }
 
+                val subtitle = TextView(this).apply {
+                    text = "Нажмите, чтобы вставить в сообщение"
+                    textSize = 11f
+                    setTextColor(Color.rgb(218, 226, 234))
+                }
+
+                titleColumn.addView(title)
+                titleColumn.addView(subtitle)
+
                 header.addView(
-                    title,
-                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
-                        gravity = Gravity.CENTER_VERTICAL
-                    }
+                    titleColumn,
+                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                 )
 
                 val closeButton = TextView(this).apply {
                     text = "×"
-                    textSize = 30f
+                    textSize = 26f
                     gravity = Gravity.CENTER
                     setTextColor(Color.WHITE)
-                    background = roundedDrawable(COLOR_HEADER_LIGHT, 24)
+                    background = roundedDrawable(COLOR_HEADER_LIGHT, 20)
                     contentDescription = "Закрыть окно смайликов"
                     setOnClickListener {
                         dialog.dismiss()
@@ -5234,11 +5246,11 @@ class MainActivity : Activity(), SettingsFragment.Listener {
 
                 header.addView(
                     closeButton,
-                    LinearLayout.LayoutParams(dp(42), dp(42))
+                    LinearLayout.LayoutParams(dp(40), dp(40))
                 )
 
-                val flowLayout = SmileyFlowLayout(this, dp(8), dp(10)).apply {
-                    setPadding(dp(4), dp(6), dp(4), dp(6))
+                val flowLayout = SmileyFlowLayout(this, dp(7), dp(8)).apply {
+                    setPadding(dp(8), dp(10), dp(8), dp(10))
                 }
 
                 smileys.forEach { smiley ->
@@ -5247,21 +5259,36 @@ class MainActivity : Activity(), SettingsFragment.Listener {
                         contentDescription = smiley.code
                     }
 
+                    val previewArea = FrameLayout(this).apply {
+                        minimumWidth = dp(36)
+                        minimumHeight = dp(36)
+                        setPadding(dp(4), dp(4), dp(4), dp(4))
+                        background = roundedDrawable(COLOR_BACKGROUND, 7)
+                        addView(
+                            preview,
+                            FrameLayout.LayoutParams(
+                                dp(SMILEY_PLACEHOLDER_SIZE_DP),
+                                dp(SMILEY_PLACEHOLDER_SIZE_DP),
+                                Gravity.CENTER
+                            )
+                        )
+                    }
+
                     val label = TextView(this).apply {
                         text = smiley.code
-                        textSize = 9f
+                        textSize = 10f
                         gravity = Gravity.CENTER
-                        setTextColor(COLOR_TEXT)
+                        setTextColor(COLOR_MUTED)
                         maxLines = 1
-                        maxWidth = dialogWidth - dp(20)
+                        maxWidth = dialogWidth - dp(50)
                         ellipsize = android.text.TextUtils.TruncateAt.END
                     }
 
                     val cell = LinearLayout(this).apply {
                         orientation = LinearLayout.VERTICAL
                         gravity = Gravity.CENTER
-                        setPadding(dp(3), dp(3), dp(3), dp(3))
-                        background = roundedDrawable(COLOR_BUTTON_LIGHT, 8)
+                        setPadding(dp(5), dp(5), dp(5), dp(5))
+                        background = roundedDrawable(COLOR_BUTTON_LIGHT, 10)
                         setOnClickListener {
                             insertComposerSmiley(smiley)
                             dialog.dismiss()
@@ -5269,10 +5296,10 @@ class MainActivity : Activity(), SettingsFragment.Listener {
                     }
 
                     cell.addView(
-                        preview,
+                        previewArea,
                         LinearLayout.LayoutParams(
-                            dp(SMILEY_PLACEHOLDER_SIZE_DP),
-                            dp(SMILEY_PLACEHOLDER_SIZE_DP)
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
                         )
                     )
                     cell.addView(
@@ -5295,7 +5322,7 @@ class MainActivity : Activity(), SettingsFragment.Listener {
                         }
                     )
 
-                    loadSmileyPreview(smiley.imageUrl, preview, dialogWidth - dp(20))
+                    loadSmileyPreview(smiley.imageUrl, preview, dialogWidth - dp(40))
                 }
 
                 val scrollView = ScrollView(this).apply {
@@ -5315,7 +5342,7 @@ class MainActivity : Activity(), SettingsFragment.Listener {
                     header,
                     LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
-                        dp(56)
+                        dp(62)
                     )
                 )
                 content.addView(
@@ -5983,8 +6010,8 @@ class MainActivity : Activity(), SettingsFragment.Listener {
         const val MAX_IMAGE_PREVIEW_HEIGHT_DP = 280
         const val MIN_IMAGE_PREVIEW_SIZE_DP = 96
         const val MAX_INLINE_IMAGE_DOWNLOAD_BYTES = 2L * 1024L * 1024L
-        const val SMILEY_PLACEHOLDER_SIZE_DP = 52
-        const val SMILEY_IMAGE_SCALE_FACTOR = 9
+        const val SMILEY_PLACEHOLDER_SIZE_DP = 18
+        const val SMILEY_IMAGE_SCALE_FACTOR = 3
         const val GIF_HEADER_SIZE = 6
         const val MEDIA_VIEWER_MAX_SCALE = 6f
         const val MAX_AUDIO_DOWNLOAD_BYTES = 8L * 1024L * 1024L

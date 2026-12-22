@@ -245,20 +245,22 @@ internal object ChatAppearance {
     }
 
     /**
-     * Создаёт фон переписки с выбранным изображением, яркостью и контрастностью.
+     * Создаёт фон переписки с выбранным изображением и параметром применения яркости и контрастности.
      *
      * При выборе WALLPAPER_NONE используется градиент текущей цветовой схемы.
-     * Все параметры изображения берутся из сохранённых настроек приложения.
+     * Яркость и контрастность применяются только при включённом applyAdjustments.
      *
      * @param context Контекст приложения.
      * @param wallpaperId Идентификатор фона; по умолчанию используется сохранённый фон.
      * @param maxDimension Максимальная сторона декодируемого изображения в пикселях.
-     * @return Изображение с центральным кадрированием и цветовыми настройками либо градиент темы.
+     * @param applyAdjustments Признак применения сохранённых яркости и контрастности.
+     * @return Изображение с центральным кадрированием или градиент темы, с цветовой коррекцией при включённом applyAdjustments.
      */
     fun wallpaperDrawable(
         context: Context,
         wallpaperId: String = wallpaper(context),
-        maxDimension: Int = MAX_WALLPAPER_DECODE_DIMENSION
+        maxDimension: Int = MAX_WALLPAPER_DECODE_DIMENSION,
+        applyAdjustments: Boolean = true
     ): Drawable {
         val option = WALLPAPER_OPTIONS.firstOrNull { it.id == wallpaperId }
             ?: WALLPAPER_OPTIONS.first()
@@ -288,16 +290,20 @@ internal object ChatAppearance {
                 inPreferredConfig = Bitmap.Config.RGB_565
             }
             val bitmap = BitmapFactory.decodeResource(context.resources, resourceId, options)
-                ?: return wallpaperDrawable(context, WALLPAPER_NONE, maxDimension)
+                ?: return wallpaperDrawable(context, WALLPAPER_NONE, maxDimension, applyAdjustments)
 
             CenterCropDrawable(bitmap)
         }
 
-        return applyWallpaperAdjustments(
-            drawable,
-            wallpaperBrightness(context),
-            wallpaperContrast(context)
-        )
+        return if (applyAdjustments) {
+            applyWallpaperAdjustments(
+                drawable,
+                wallpaperBrightness(context),
+                wallpaperContrast(context)
+            )
+        } else {
+            drawable
+        }
     }
 
     /**
